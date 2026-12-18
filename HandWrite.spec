@@ -12,7 +12,16 @@ a = Analysis(
     binaries=[],
     # 字体库与图标同时打入包内作为兜底；发行压缩包里还会在 exe 同级附带 ttf_library 方便用户增删字体
     datas=[("ttf_library", "ttf_library"), ("icon/icon.jpeg", "icon")],
-    hiddenimports=[],
+    hiddenimports=[
+        "handwriting",
+        "docx_render",
+        "document",
+        "doc_canvas",
+        "fitz",
+        "docx",
+        "lxml.etree",
+        "lxml._elementpath",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

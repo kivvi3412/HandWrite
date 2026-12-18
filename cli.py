@@ -63,6 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ai-base-url", default=None, help="自定义 OpenAI 兼容接口的 Base URL")
     parser.add_argument("--ai-key", default=None, help="API Key（默认读取项目目录 .env 或对应环境变量）")
     parser.add_argument("--ai-model", default=None, help="模型名称（默认使用服务商推荐模型）")
+    parser.add_argument("--doc", default=None, help="文档填充模式：导入 PDF / Word(.docx) 文档")
+    parser.add_argument("--boxes", default=None, help="文档模式文字框 JSON 文件（由界面保存或手写，例如示例配置）")
+    parser.add_argument("--doc-scale", type=float, default=2.0, help="文档模式导出渲染倍率 1~4（默认 2.0）")
+    parser.add_argument("--doc-prefix", default=None, help="文档模式导出文件名前缀（默认使用文档文件名）")
+    parser.add_argument("--save-boxes", default=None, help="文档模式导出后把当前文字框配置保存为 JSON 文件")
     return parser
 
 
@@ -119,6 +124,9 @@ def main(argv=None) -> int:
         print("背景样式：", " / ".join(basic.background_style_list))
         print("渲染精度：", " / ".join(basic.default_rate_dict.keys()))
         return 0
+
+    if args.doc:
+        return _run_doc_mode(args, basic)
 
     generator = handwrite_generator()
     params = dict(generator.template_params)
@@ -221,7 +229,78 @@ _AI_CONFIG_KEYS = {
     "margin_top", "margin_bottom", "margin_left", "margin_right", "paragraph_indent",
     "background_style", "text_color", "background_color", "line_spacing_sigma", "font_size_sigma",
     "word_spacing_sigma", "perturb_x_sigma", "perturb_y_sigma", "perturb_theta_sigma", "rate", "seed",
+    "slant", "baseline_sigma", "line_theta_sigma", "ink_variation", "ink_weight", "clarity",
 }
+
+
+def _run_doc_mode(args, basic: BasicTools) -> int:
+    """命令行文档填充模式：导入 PDF / Word，套用文字框 JSON，合成手写并导出。"""
+    from document import DocumentError, DocumentProject
+
+    try:
+        project = DocumentProject.load(args.doc)
+    except DocumentError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.boxes:
+        try:
+            project.load_state(args.boxes)
+        except Exception as exc:  # noqa: BLE001
+            print(f"错误：读取文字框配置失败：{exc}", file=sys.stderr)
+            return 2
+    if args.ai:
+        generator = handwrite_generator()
+        params = dict(generator.template_params)
+        if args.text_color and args.text_color in basic.font_color_dict:
+            params["default_fill"] = basic.font_color_dict[args.text_color]
+        try:
+            return _run_ai(args, params, "", generator, project=project)
+        finally:
+            project.close()
+    formats = [item.strip() for item in args.formats.split(",") if item.strip()]
+    if not formats or any(f not in {"png", "pdf", "long"} for f in formats):
+        print("错误：--formats 只能是 png / pdf / long 的组合", file=sys.stderr)
+        return 2
+    if not 1.0 <= args.doc_scale <= 4.0:
+        print("错误：--doc-scale 必须在 1~4 之间", file=sys.stderr)
+        return 2
+    generator = handwrite_generator()
+    params = dict(generator.template_params)
+    if args.text_color:
+        if args.text_color not in basic.font_color_dict:
+            print(f"错误：未知字体颜色：{args.text_color}", file=sys.stderr)
+            return 2
+        params["default_fill"] = basic.font_color_dict[args.text_color]
+    prefix = args.doc_prefix or Path(project.path).stem or "document"
+    try:
+        result = project.export(
+            args.output_dir,
+            formats=formats,
+            scale=args.doc_scale,
+            style_params=params,
+            prefix=prefix,
+            progress=lambda page: print(f"\r正在合成第 {page}/{project.page_count()} 页…", end="", file=sys.stderr, flush=True),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"\n错误：{exc}", file=sys.stderr)
+        return 1
+    print("", file=sys.stderr)
+    if args.save_boxes:
+        project.save_state(args.save_boxes)
+    summary = {
+        "dir": str(result["dir"]),
+        "pages": result["pages"],
+        "boxes": result["boxes"],
+        "png": [str(p) for p in result["png"]],
+        "pdf": str(result["pdf"]) if result["pdf"] else None,
+        "long_image": str(result["long_image"]) if result["long_image"] else None,
+        "warnings": result.get("warnings") or [],
+    }
+    if args.result_json:
+        Path(args.result_json).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    project.close()
+    return 0
 
 
 def _ai_apply_params(params: dict, arguments: dict, basic: BasicTools) -> dict:
@@ -307,6 +386,26 @@ def _ai_apply_params(params: dict, arguments: dict, basic: BasicTools) -> dict:
                 plan[key] = to_float(key, 20.0)
         if arguments.get("perturb_theta_sigma") is not None:
             plan["perturb_theta_sigma"] = to_float("perturb_theta_sigma", 1.0)
+        for key, maximum in (
+            ("baseline_sigma", 20.0),
+            ("line_theta_sigma", 0.05),
+            ("ink_variation", 0.45),
+            ("ink_weight", 3.0),
+            ("clarity", 2.0),
+        ):
+            if arguments.get(key) is not None:
+                plan[key] = to_float(key, maximum)
+        if arguments.get("slant") is not None:
+            value = arguments["slant"]
+            if isinstance(value, bool):
+                raise ValueError("slant 必须是数字")
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise ValueError("slant 必须是数字") from None
+            if not -0.5 <= number <= 0.5:
+                raise ValueError("slant 超出范围（-0.5~0.5）")
+            plan["slant"] = number
         if arguments.get("rate") is not None:
             rate = to_int("rate", 1, 64)
             if rate not in basic.default_rate_dict.values():
@@ -329,6 +428,9 @@ def _ai_apply_params(params: dict, arguments: dict, basic: BasicTools) -> dict:
         "word_spacing_sigma": "default_word_spacing_sigma", "perturb_x_sigma": "default_perturb_x_sigma",
         "perturb_y_sigma": "default_perturb_y_sigma", "perturb_theta_sigma": "default_perturb_theta_sigma",
         "rate": "rate", "seed": "default_seed",
+        "slant": "default_slant", "baseline_sigma": "default_baseline_sigma",
+        "line_theta_sigma": "default_line_theta_sigma", "ink_variation": "default_ink_variation",
+        "ink_weight": "default_ink_weight", "clarity": "default_clarity",
     }
     for key, param_key in mapping.items():
         if key in plan:
@@ -344,7 +446,7 @@ def _ai_apply_params(params: dict, arguments: dict, basic: BasicTools) -> dict:
     return {"ok": True, "applied": applied}
 
 
-def _run_ai(args, params: dict, text: str, generator: handwrite_generator) -> int:
+def _run_ai(args, params: dict, text: str, generator: handwrite_generator, project=None) -> int:
     from ai_client import AIClient, AIError, get_provider, resolve_api_key, run_agent_loop
 
     provider = get_provider(args.ai_provider)
@@ -372,6 +474,37 @@ def _run_ai(args, params: dict, text: str, generator: handwrite_generator) -> in
     state = {"text": text, "params": dict(params), "last_result": None}
     if args.seed is not None:
         state["params"]["default_seed"] = args.seed
+    doc_holder = {"project": project}
+
+    def doc_summary() -> dict | None:
+        proj = doc_holder["project"]
+        if proj is None:
+            return None
+        return {
+            "source": Path(proj.path).name,
+            "kind": proj.kind,
+            "pages": proj.page_count(),
+            "page_size": [round(proj.page_size(0)[0], 1), round(proj.page_size(0)[1], 1)],
+            "box_count": len(proj.boxes),
+            "export_scale": args.doc_scale,
+            "output_root": args.output_dir,
+        }
+
+    def box_dict(box) -> dict:
+        from document import fit_box_font
+
+        try:
+            _fs, _ls, fits = fit_box_font(box, state["params"])
+        except Exception:  # noqa: BLE001
+            fits = True
+        return {
+            "id": box.id, "name": box.name, "page": box.page,
+            "x": round(box.x, 1), "y": round(box.y, 1), "w": round(box.w, 1), "h": round(box.h, 1),
+            "text": box.text, "font": box.font, "font_size": box.font_size,
+            "line_spacing": box.line_spacing, "align": box.align,
+            "paragraph_indent": box.paragraph_indent, "text_color": box.text_color,
+            "auto_fit": box.auto_fit, "fits": fits,
+        }
 
     def current_state() -> dict:
         p = state["params"]
@@ -403,8 +536,15 @@ def _run_ai(args, params: dict, text: str, generator: handwrite_generator) -> in
                 "perturb_x_sigma": round(float(p["default_perturb_x_sigma"]), 4),
                 "perturb_y_sigma": round(float(p["default_perturb_y_sigma"]), 4),
                 "perturb_theta_sigma": round(float(p["default_perturb_theta_sigma"]), 4),
+                "slant": round(float(p.get("default_slant", 0.10)), 3),
+                "baseline_sigma": round(float(p.get("default_baseline_sigma", 1.5)), 3),
+                "line_theta_sigma": round(float(p.get("default_line_theta_sigma", 0.004)), 4),
+                "ink_variation": round(float(p.get("default_ink_variation", 0.08)), 3),
+                "ink_weight": round(float(p.get("default_ink_weight", 0.15)), 3),
+                "clarity": round(float(p.get("default_clarity", 1.0)), 3),
                 "rate": p["rate"], "seed": p.get("default_seed"),
             },
+            "document": doc_summary(),
             "fonts": list(fonts[0]),
             "paper_presets": {k: list(v) for k, v in basic.paper_preset_dict.items() if v},
             "style_presets": {k: {sk: float(sv) for sk, sv in v.items()} for k, v in basic.style_preset_dict.items()},
@@ -487,6 +627,172 @@ def _run_ai(args, params: dict, text: str, generator: handwrite_generator) -> in
                 "pdf": str(result["pdf"]) if result["pdf"] else None,
                 "long_image": str(result["long_image"]) if result["long_image"] else None,
             }
+        if name == "list_document_boxes":
+            proj = doc_holder["project"]
+            if proj is None:
+                return {"ok": False, "error": "当前尚未导入文档：命令行请使用 --doc 指定 PDF / Word(.docx) 文件后再让 AI 操作文字框"}
+            fonts = BasicTools.get_ttf_file_path()[0]
+            return {
+                "ok": True, "document": doc_summary(),
+                "boxes": [box_dict(box) for box in proj.boxes],
+                "fonts": list(fonts), "colors": list(basic.font_color_dict.keys()),
+                "aligns": ["left", "center", "right"],
+            }
+        if name == "set_box_text":
+            proj = doc_holder["project"]
+            if proj is None:
+                return {"ok": False, "error": "当前尚未导入文档：命令行请使用 --doc 指定文件"}
+            key = ""
+            for k in ("box_id", "id", "box", "name"):
+                if arguments.get(k) is not None and str(arguments[k]).strip():
+                    key = str(arguments[k]).strip()
+                    break
+            box = proj.find_box(key)
+            if box is None:
+                ids = "、".join(f"{b.id}（{b.name}）" for b in proj.boxes) or "暂无"
+                return {"ok": False, "error": f"找不到文字框：{key}；现有文字框：{ids}"}
+            if not isinstance(arguments.get("text"), str):
+                return {"ok": False, "error": "text 必须是字符串"}
+            try:
+                if arguments.get("font_size") is not None:
+                    size = int(arguments["font_size"])
+                    if not 6 <= size <= 200:
+                        raise ValueError("font_size 超出范围（6~200）")
+                    box.font_size = size
+                if arguments.get("line_spacing") is not None:
+                    spacing = int(arguments["line_spacing"])
+                    if not 6 <= spacing <= 400:
+                        raise ValueError("line_spacing 超出范围（6~400）")
+                    box.line_spacing = spacing
+                box.line_spacing = max(box.line_spacing, box.font_size)
+                if arguments.get("align") is not None:
+                    amap = {"left": "left", "center": "center", "right": "right", "左": "left", "居中": "center", "右": "right"}
+                    align = amap.get(str(arguments["align"]).strip().lower())
+                    if align is None:
+                        raise ValueError("align 只能是 left / center / right")
+                    box.align = align
+                if arguments.get("paragraph_indent") is not None:
+                    indent = int(arguments["paragraph_indent"])
+                    if not 0 <= indent <= 8:
+                        raise ValueError("paragraph_indent 超出范围（0~8）")
+                    box.paragraph_indent = indent
+                if arguments.get("text_color") is not None:
+                    color = str(arguments["text_color"]).strip()
+                    if color not in basic.font_color_dict:
+                        raise ValueError(f"未知字体颜色：{color}，可选：{' / '.join(basic.font_color_dict.keys())}")
+                    box.text_color = color
+                if arguments.get("font") is not None and str(arguments["font"]).strip():
+                    wanted = str(arguments["font"]).strip()
+                    names = BasicTools.get_ttf_file_path()[0]
+                    matched = next((n for n in names if n == wanted or wanted.lower() in n.lower() or n.lower() in wanted.lower()), None)
+                    if matched is None:
+                        raise ValueError(f"找不到字体：{wanted}，可用字体：{'、'.join(names)}")
+                    box.font = matched
+                if arguments.get("auto_fit") is not None:
+                    box.auto_fit = bool(arguments["auto_fit"])
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            box.text = arguments["text"]
+            return {"ok": True, "box": box_dict(box)}
+        if name == "create_box":
+            proj = doc_holder["project"]
+            if proj is None:
+                return {"ok": False, "error": "当前尚未导入文档：命令行请使用 --doc 指定文件"}
+            try:
+                page = int(arguments.get("page", 0) or 0)
+                if not 0 <= page < proj.page_count():
+                    raise ValueError(f"page 超出范围（0~{proj.page_count() - 1}）")
+                for k in ("x", "y", "w", "h"):
+                    if arguments.get(k) is None:
+                        raise ValueError(f"缺少参数 {k}")
+                x, y, w, h = (float(arguments[k]) for k in ("x", "y", "w", "h"))
+                if w < 8 or h < 8:
+                    raise ValueError("w 和 h 必须大于等于 8 像素")
+                font = ""
+                if arguments.get("font") and str(arguments["font"]).strip():
+                    wanted = str(arguments["font"]).strip()
+                    names = BasicTools.get_ttf_file_path()[0]
+                    matched = next((n for n in names if n == wanted or wanted.lower() in n.lower() or n.lower() in wanted.lower()), None)
+                    if matched is None:
+                        raise ValueError(f"找不到字体：{wanted}，可用字体：{'、'.join(names)}")
+                    font = matched
+                font_size = int(arguments.get("font_size", 20) or 20)
+                if not 6 <= font_size <= 200:
+                    raise ValueError("font_size 超出范围（6~200）")
+                line_spacing = int(arguments.get("line_spacing", font_size * 3 // 2) or (font_size * 3 // 2))
+                if not 6 <= line_spacing <= 400:
+                    raise ValueError("line_spacing 超出范围（6~400）")
+                line_spacing = max(line_spacing, font_size)
+                amap = {"left": "left", "center": "center", "right": "right", "左": "left", "居中": "center", "右": "right"}
+                align = amap.get(str(arguments.get("align", "left")).strip().lower())
+                if align is None:
+                    raise ValueError("align 只能是 left / center / right")
+                indent = int(arguments.get("paragraph_indent", 2))
+                if not 0 <= indent <= 8:
+                    raise ValueError("paragraph_indent 超出范围（0~8）")
+                color = str(arguments.get("text_color", "蓝黑")).strip()
+                if color not in basic.font_color_dict:
+                    raise ValueError(f"未知字体颜色：{color}")
+                text_value = arguments.get("text", "")
+                if not isinstance(text_value, str):
+                    raise ValueError("text 必须是字符串")
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            kwargs = dict(
+                text=text_value, font=font, font_size=font_size, line_spacing=line_spacing,
+                word_spacing=0, paragraph_indent=indent, align=align, text_color=color,
+                padding=4, auto_fit=bool(arguments.get("auto_fit", True)),
+            )
+            if arguments.get("name"):
+                kwargs["name"] = str(arguments["name"])
+            box = proj.add_box(page, x, y, w, h, **kwargs)
+            return {"ok": True, "box": box_dict(box)}
+        if name == "delete_box":
+            proj = doc_holder["project"]
+            if proj is None:
+                return {"ok": False, "error": "当前尚未导入文档：命令行请使用 --doc 指定文件"}
+            key = ""
+            for k in ("box_id", "id", "box", "name"):
+                if arguments.get(k) is not None and str(arguments[k]).strip():
+                    key = str(arguments[k]).strip()
+                    break
+            box = proj.find_box(key)
+            if box is None:
+                return {"ok": False, "error": f"找不到文字框：{key}"}
+            info = {"id": box.id, "name": box.name, "page": box.page}
+            proj.remove_box(box.id)
+            return {"ok": True, "deleted": info, "remaining": len(proj.boxes)}
+        if name == "export_document":
+            proj = doc_holder["project"]
+            if proj is None:
+                return {"ok": False, "error": "当前尚未导入文档：命令行请使用 --doc 指定文件"}
+            formats = arguments.get("formats") or ["png", "pdf"]
+            if isinstance(formats, str):
+                formats = [item.strip() for item in formats.split(",") if item.strip()]
+            if not isinstance(formats, list) or not formats or any(str(f) not in {"png", "pdf", "long"} for f in formats):
+                return {"ok": False, "error": "formats 必须是数组且元素只能是 png / pdf / long"}
+            try:
+                scale = float(arguments.get("scale", args.doc_scale) or args.doc_scale)
+                if not 1.0 <= scale <= 4.0:
+                    raise ValueError("scale 超出范围（1~4）")
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            prefix = str(arguments.get("prefix") or args.doc_prefix or Path(proj.path).stem or "document")
+            try:
+                result = proj.export(
+                    args.output_dir, formats=[str(f) for f in formats], scale=scale,
+                    style_params=state["params"], prefix=prefix,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc)}
+            state["last_result"] = result
+            return {
+                "ok": True, "dir": str(result["dir"]), "pages": result["pages"], "boxes": result["boxes"],
+                "png": [str(p) for p in result["png"]],
+                "pdf": str(result["pdf"]) if result["pdf"] else None,
+                "long_image": str(result["long_image"]) if result["long_image"] else None,
+                "warnings": result.get("warnings") or [],
+            }
         return {"ok": False, "error": f"未知工具：{name}"}
 
     def on_event(kind, name, arguments, result):
@@ -511,11 +817,14 @@ def _run_ai(args, params: dict, text: str, generator: handwrite_generator) -> in
         summary = {
             "dir": str(result["dir"]),
             "pages": result["pages"],
-            "seed": result["seed"],
+            "seed": result.get("seed"),
             "png": [str(p) for p in result["png"]],
             "pdf": str(result["pdf"]) if result["pdf"] else None,
             "long_image": str(result["long_image"]) if result["long_image"] else None,
         }
+        if "boxes" in result:
+            summary["boxes"] = result["boxes"]
+            summary["warnings"] = result.get("warnings") or []
         if args.result_json:
             Path(args.result_json).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2))

@@ -14,14 +14,15 @@ import time
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QEventLoop, QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QEventLoop, QPointF, QThread, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices, QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QGraphicsPixmapItem, QGraphicsScene
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QGraphicsPixmapItem, QGraphicsScene, QMessageBox
 
 from QT_GUI.qt_gui import Ui_Form
 from ai_client import AIClient, AIError, PROVIDERS, api_key_source, get_provider, resolve_api_key, run_agent_loop
 from config import Config
 from core import DEFAULT_PARAMS, handwrite_generator, validate_params
+from document import DocumentError, DocumentProject, PREVIEW_SCALE, fit_box_font, render_box, resolve_font_path
 from tools import APP_VERSION, BasicTools, app_root, resource_path
 
 DEFAULT_TEXT = (
@@ -54,6 +55,38 @@ class ExportWorker(QThread):
                 formats=self.formats,
                 output_root=self.output_root,
                 seed=self.seed,
+                progress=lambda page: self.progress.emit(page),
+            )
+            self.succeeded.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
+class DocExportWorker(QThread):
+    """文档合成导出线程：底图已在主线程预渲染并缓存，这里只做纯 PIL 的文字框合成与写文件。"""
+
+    progress = Signal(int)
+    succeeded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, project: DocumentProject, formats: list[str], scale: float, output_root: str,
+                 style_params: dict, prefix: str = "document", parent=None):
+        super().__init__(parent)
+        self.project = project
+        self.formats = formats
+        self.scale = scale
+        self.output_root = output_root
+        self.style_params = style_params
+        self.prefix = prefix
+
+    def run(self):
+        try:
+            result = self.project.export(
+                self.output_root,
+                formats=self.formats,
+                scale=self.scale,
+                style_params=self.style_params,
+                prefix=self.prefix,
                 progress=lambda page: self.progress.emit(page),
             )
             self.succeeded.emit(result)
@@ -130,6 +163,19 @@ class Windows(QDialog, Ui_Form):
         self.ai_transcript: list[tuple[str, str]] = []
         self.output_root = str(app_root() / "outputs")
 
+        # ---------- v2.2 文档填充模式状态 ----------
+        self._mode = "handwrite"  # "handwrite" / "document"
+        self.doc_project: DocumentProject | None = None
+        self._doc_page_index = 0
+        self._doc_selected_id: str | None = None
+        self._doc_loading = False
+        self._doc_pixmap: QPixmap | None = None
+        self._doc_worker: DocExportWorker | None = None
+        self._doc_last_result: dict | None = None
+        self._doc_drag_active = False
+        self._doc_composite = None  # 当前页合成预览图（PIL Image）
+        self._doc_box_warnings: dict = {}
+
         icon_file = resource_path("icon/icon.jpeg")
         if icon_file.is_file():
             self.setWindowIcon(QIcon(str(icon_file)))
@@ -138,6 +184,11 @@ class Windows(QDialog, Ui_Form):
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(400)
         self.preview_timer.timeout.connect(self.refresh_preview)
+
+        self._doc_resize_timer = QTimer(self)
+        self._doc_resize_timer.setSingleShot(True)
+        self._doc_resize_timer.setInterval(90)
+        self._doc_resize_timer.timeout.connect(self._display_doc_canvas)
 
         self._populate_widgets()
         self._connect_signals()
@@ -193,6 +244,36 @@ class Windows(QDialog, Ui_Form):
         self.combo_resolution.clear()
         self.combo_resolution.addItems(list(self.basic_tools.default_rate_dict.keys()))
         self.combo_resolution.setCurrentText("x4")
+
+        # ---------- v2.2 真人笔迹参数 ----------
+        self.spin_slant.setValue(float(p.get("default_slant", 0.10)))
+        self.spin_baseline_sigma.setValue(float(p.get("default_baseline_sigma", 1.5)))
+        self.spin_line_theta_sigma.setValue(float(p.get("default_line_theta_sigma", 0.004)))
+        self.spin_ink_variation.setValue(float(p.get("default_ink_variation", 0.08)))
+        self.spin_ink_weight.setValue(float(p.get("default_ink_weight", 0.15)))
+        self.spin_clarity.setValue(float(p.get("default_clarity", 1.0)))
+
+        # ---------- v2.2 文档填充面板控件 ----------
+        self.combo_box_font.clear()
+        self.combo_box_font.addItems(self.ttf_names)
+        self.combo_box_align.clear()
+        self.combo_box_align.addItems(["左对齐", "居中", "右对齐"])
+        self.combo_box_color.clear()
+        self.combo_box_color.addItems(list(self.basic_tools.font_color_dict.keys()))
+        self.combo_box_color.setCurrentText("蓝黑")
+        self.spin_box_font_size.setValue(20)
+        self.spin_box_line_spacing.setValue(30)
+        self.spin_box_indent.setValue(2)
+        self.checkBox_box_autofit.setChecked(True)
+        self.combo_doc_scale.clear()
+        self.combo_doc_scale.addItem("x1.5 清晰", 1.5)
+        self.combo_doc_scale.addItem("x2 高清（推荐）", 2.0)
+        self.combo_doc_scale.addItem("x3 超清", 3.0)
+        self.combo_doc_scale.setCurrentIndex(1)
+        self.checkBox_doc_png.setChecked(True)
+        self.checkBox_doc_pdf.setChecked(True)
+        self._set_doc_controls_enabled(False)
+        self.doc_view.clear_canvas()
 
         self.lineEdit_seed.setText("")
         self.textEdit_main.setPlainText(DEFAULT_TEXT)
@@ -266,6 +347,15 @@ class Windows(QDialog, Ui_Form):
             self.spin_perturb_theta_sigma,
         ):
             widget.valueChanged.connect(self._on_sigma_edited)
+        for widget in (
+            self.spin_slant,
+            self.spin_baseline_sigma,
+            self.spin_line_theta_sigma,
+            self.spin_ink_variation,
+            self.spin_ink_weight,
+            self.spin_clarity,
+        ):
+            widget.valueChanged.connect(self._schedule_preview)
         self.combo_char_color.currentIndexChanged.connect(self._schedule_preview)
         self.combo_background_color.currentIndexChanged.connect(self._schedule_preview)
         self.combo_background_style.currentIndexChanged.connect(self._schedule_preview)
@@ -288,11 +378,42 @@ class Windows(QDialog, Ui_Form):
         self.pushButton_ai_clear.clicked.connect(self.ai_clear)
 
         # 快捷键
-        QShortcut(QKeySequence("Ctrl+E"), self, activated=self.export)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self._export_current_mode)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_config)
         QShortcut(QKeySequence("F5"), self, activated=self.refresh_preview)
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.ai_send)
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.ai_send)
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_ctrl_o)
+
+        # ---------- v2.2 模式切换 ----------
+        self.pushButton_mode_handwrite.clicked.connect(lambda: self._switch_mode("handwrite"))
+        self.pushButton_mode_document.clicked.connect(lambda: self._switch_mode("document"))
+
+        # ---------- v2.2 文档填充 ----------
+        self.pushButton_import_doc.clicked.connect(self.import_document)
+        self.pushButton_box_delete.clicked.connect(self.delete_selected_box)
+        self.pushButton_box_duplicate.clicked.connect(self.duplicate_selected_box)
+        self.pushButton_box_reroll.clicked.connect(self.reroll_selected_box)
+        self.pushButton_doc_export.clicked.connect(self.export_document)
+        self.pushButton_doc_open.clicked.connect(self.open_document_output_dir)
+        self.pushButton_doc_load_boxes.clicked.connect(self.load_boxes_json)
+        self.pushButton_doc_save_boxes.clicked.connect(self.save_boxes_json)
+        self.listWidget_boxes.currentRowChanged.connect(self._on_box_list_row_changed)
+        self.textEdit_box_text.textChanged.connect(self._on_box_props_changed)
+        self.combo_box_font.currentIndexChanged.connect(self._on_box_props_changed)
+        self.combo_box_align.currentIndexChanged.connect(self._on_box_props_changed)
+        self.combo_box_color.currentIndexChanged.connect(self._on_box_props_changed)
+        self.spin_box_font_size.valueChanged.connect(self._on_box_props_changed)
+        self.spin_box_line_spacing.valueChanged.connect(self._on_box_props_changed)
+        self.spin_box_indent.valueChanged.connect(self._on_box_props_changed)
+        self.checkBox_box_autofit.toggled.connect(self._on_box_props_changed)
+
+        self.doc_view.boxCreated.connect(self._on_canvas_box_created)
+        self.doc_view.boxSelected.connect(self._on_canvas_box_selected)
+        self.doc_view.boxModified.connect(self._on_canvas_box_modified)
+        self.doc_view.boxDeleteRequested.connect(self._on_canvas_box_delete)
+        self.doc_view.boxDoubleClicked.connect(self._on_canvas_box_double_clicked)
+        self.doc_view.selectionCleared.connect(self._on_canvas_selection_cleared)
 
     # ================================================================ 通用
     def set_status(self, text: str, kind: str = "info"):
@@ -349,6 +470,12 @@ class Windows(QDialog, Ui_Form):
         params["default_perturb_x_sigma"] = self.spin_perturb_x_sigma.value()
         params["default_perturb_y_sigma"] = self.spin_perturb_y_sigma.value()
         params["default_perturb_theta_sigma"] = self.spin_perturb_theta_sigma.value()
+        params["default_slant"] = self.spin_slant.value()
+        params["default_baseline_sigma"] = self.spin_baseline_sigma.value()
+        params["default_line_theta_sigma"] = self.spin_line_theta_sigma.value()
+        params["default_ink_variation"] = self.spin_ink_variation.value()
+        params["default_ink_weight"] = self.spin_ink_weight.value()
+        params["default_clarity"] = self.spin_clarity.value()
         params["default_paragraph_indent"] = self.spin_paragraph_indent.value()
         seed_text = self.lineEdit_seed.text().strip()
         params["default_seed"] = int(seed_text) if seed_text.isdigit() else (seed_text or None)
@@ -491,6 +618,15 @@ class Windows(QDialog, Ui_Form):
         self._show_current_page(0)
 
     def _step_page(self, delta: int):
+        if self._mode == "document":
+            if self.doc_project is None:
+                return
+            index = self._doc_page_index + delta
+            if 0 <= index < self.doc_project.page_count() and index != self._doc_page_index:
+                self._doc_page_index = index
+                self._sync_doc_nav()
+                self.refresh_document_preview()
+            return
         if not self._preview_pixmaps:
             return
         index = self.page_number.currentIndex() + delta
@@ -498,6 +634,13 @@ class Windows(QDialog, Ui_Form):
             self.page_number.setCurrentIndex(index)
 
     def _show_current_page(self, index):
+        if self._mode == "document":
+            if self.doc_project is not None and 0 <= index < self.doc_project.page_count():
+                if index != self._doc_page_index:
+                    self._doc_page_index = index
+                    self.refresh_document_preview()
+                self._update_doc_nav_buttons()
+            return
         if not self._preview_pixmaps or index < 0 or index >= len(self._preview_pixmaps):
             return
         source = self._preview_pixmaps[index]
@@ -521,10 +664,17 @@ class Windows(QDialog, Ui_Form):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self._mode == "document":
+            if self._doc_composite is not None:
+                self._doc_resize_timer.start()
+            return
         if self._preview_pixmaps:
             self._show_current_page(self.page_number.currentIndex())
 
     def refresh_preview(self):
+        if self._mode == "document":
+            self.refresh_document_preview()
+            return
         if self._worker is not None and self._worker.isRunning():
             return
         text = self.textEdit_main.toPlainText()
@@ -558,6 +708,693 @@ class Windows(QDialog, Ui_Form):
             f"预览已更新 · {len(images)} 页 · 字体「{self.combo_ttf.currentText()}」· 随机种子 {self.preview_generator.last_seed}",
             "info",
         )
+
+    # ================================================================ v2.2 模式切换与文档填充
+    def _on_ctrl_o(self):
+        if self._mode == "document":
+            self.import_document()
+        else:
+            self.import_text()
+
+    def _export_current_mode(self):
+        if self._mode == "document":
+            self.export_document()
+        else:
+            self.export()
+
+    def _switch_mode(self, mode: str):
+        if mode not in ("handwrite", "document"):
+            return
+        self._mode = mode
+        self.pushButton_mode_handwrite.setChecked(mode == "handwrite")
+        self.pushButton_mode_document.setChecked(mode == "document")
+        self.preview_stack.setCurrentIndex(0 if mode == "handwrite" else 1)
+        self.panel_stack.setCurrentIndex(0 if mode == "handwrite" else 1)
+        if mode == "handwrite":
+            if self._preview_pixmaps:
+                self._show_current_page(self.page_number.currentIndex())
+            return
+        if self.doc_project is None:
+            self.doc_view.clear_canvas()
+            self._doc_composite = None
+            self._sync_doc_nav_empty()
+            self.set_status("请点击「📄 导入 PDF / Word」选择文件，或直接把 .pdf / .docx 文件拖进窗口", "info")
+        else:
+            self._refresh_box_list()
+            self._sync_doc_nav()
+            self.refresh_document_preview()
+
+    def _set_doc_controls_enabled(self, enabled: bool):
+        for widget in (
+            self.listWidget_boxes,
+            self.pushButton_box_delete,
+            self.pushButton_box_duplicate,
+            self.pushButton_box_reroll,
+            self.pushButton_doc_load_boxes,
+            self.pushButton_doc_save_boxes,
+            self.checkBox_box_autofit,
+            self.spin_box_font_size,
+            self.spin_box_line_spacing,
+            self.spin_box_indent,
+            self.checkBox_doc_png,
+            self.checkBox_doc_pdf,
+            self.combo_doc_scale,
+            self.pushButton_doc_export,
+        ):
+            widget.setEnabled(enabled)
+        # 文字框编辑控件仅在选中文字框时启用
+        has_selection = bool(enabled and self.doc_project is not None and self._doc_selected_id)
+        for widget in (
+            self.textEdit_box_text,
+            self.combo_box_font,
+            self.combo_box_align,
+            self.combo_box_color,
+        ):
+            widget.setEnabled(has_selection)
+
+    def _sync_doc_nav_empty(self):
+        self.page_number.blockSignals(True)
+        self.page_number.clear()
+        self.page_number.blockSignals(False)
+        self.label_page_count.setText("共 0 页")
+        self.label_preview_info.setText("等待导入文档")
+        self.pushButton_prev.setEnabled(False)
+        self.pushButton_next.setEnabled(False)
+
+    def _sync_doc_nav(self):
+        project = self.doc_project
+        if project is None:
+            self._sync_doc_nav_empty()
+            return
+        count = project.page_count()
+        self.page_number.blockSignals(True)
+        self.page_number.clear()
+        self.page_number.addItems([str(i + 1) for i in range(count)])
+        if 0 <= self._doc_page_index < count:
+            self.page_number.setCurrentIndex(self._doc_page_index)
+        self.page_number.blockSignals(False)
+        self.label_page_count.setText(f"共 {count} 页")
+        self.label_preview_info.setText("文档模式 · 拖拽框选文字框")
+        self._update_doc_nav_buttons()
+
+    def _update_doc_nav_buttons(self):
+        count = self.doc_project.page_count() if self.doc_project is not None else 0
+        self.pushButton_prev.setEnabled(self._doc_page_index > 0)
+        self.pushButton_next.setEnabled(self._doc_page_index < count - 1)
+
+    def import_document(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入 PDF / Word 文档",
+            "",
+            "文档文件 (*.pdf *.docx *.doc);;PDF 文件 (*.pdf);;Word 文档 (*.docx);;所有文件 (*)",
+        )
+        if not path:
+            return False
+        return self.load_document(path)
+
+    def load_document(self, path: str) -> bool:
+        if self._doc_worker is not None and self._doc_worker.isRunning():
+            self.set_status("正在导出手写文档，请稍候再导入新文件", "info")
+            return False
+        try:
+            project = DocumentProject.load(path)
+        except DocumentError as exc:
+            self.set_status(f"导入失败：{exc}", "error")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"导入失败：{exc}", "error")
+            return False
+        if self.doc_project is not None:
+            self.doc_project.close()
+        self.doc_project = project
+        self._doc_page_index = 0
+        self._doc_selected_id = None
+        self._doc_composite = None
+        self._doc_box_warnings = {}
+        self._doc_last_result = None
+        self.label_doc_name.setText(Path(project.path).name)
+        self.label_doc_name.setToolTip(project.path)
+        self.label_doc_pages.setText(f"{project.page_count()} 页")
+        self._switch_mode("document")
+        self._set_doc_controls_enabled(True)
+        self._load_box_to_panel(None, reset_controls=True)
+        self._refresh_box_list()
+        self._sync_doc_nav()
+        self._doc_loading = True
+        try:
+            self.combo_box_font.setCurrentIndex(max(0, self.combo_ttf.currentIndex()))
+        finally:
+            self._doc_loading = False
+        self.refresh_document_preview()
+        self.set_status(
+            f"已导入「{Path(project.path).name}」· {project.page_count()} 页 · "
+            f"在左侧页面上按住鼠标拖拽框选文字区域，可创建多个文字框",
+            "success",
+        )
+        return True
+
+    # ---------------------------------------------------------------- 文档预览渲染
+    def refresh_document_preview(self):
+        if self._mode != "document":
+            return
+        project = self.doc_project
+        if project is None:
+            self.doc_view.clear_canvas()
+            self._doc_composite = None
+            return
+        if self._doc_page_index >= project.page_count():
+            self._doc_page_index = max(0, project.page_count() - 1)
+        style_params = self.collect_params()
+        try:
+            image = project.render_page(
+                self._doc_page_index, scale=PREVIEW_SCALE, with_boxes=True, style_params=style_params
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"文档预览失败：{exc}", "error")
+            return
+        warnings: dict = {}
+        for box in project.boxes_on_page(self._doc_page_index):
+            if box.text.strip():
+                try:
+                    _fs, _ls, fits = fit_box_font(box, style_params)
+                except Exception:  # noqa: BLE001
+                    fits = True
+                warnings[box.id] = not fits
+            else:
+                warnings[box.id] = False
+        self._doc_warnings = warnings
+        self._doc_box_warnings = warnings
+        self._doc_composite = image
+        self._display_doc_canvas()
+
+    def _display_doc_canvas(self):
+        if self._mode != "document":
+            return
+        project = self.doc_project
+        image = self._doc_composite
+        if project is None or image is None:
+            self.doc_view.clear_canvas()
+            return
+        vp = self.doc_view.viewport().size()
+        avail_w = max(vp.width() - 44, 120)
+        avail_h = max(vp.height() - 44, 120)
+        source = self._pil_to_pixmap(image)
+        scaled = source.scaled(
+            avail_w, avail_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        logical_w, logical_h = project.page_size(self._doc_page_index)
+        origin = QPointF(
+            22 + max(0, (avail_w - scaled.width()) / 2.0),
+            22 + max(0, (avail_h - scaled.height()) / 2.0),
+        )
+        warnings = getattr(self, "_doc_warnings", {})
+        boxes_info = [
+            {
+                "id": box.id,
+                "name": box.name,
+                "x": box.x,
+                "y": box.y,
+                "w": box.w,
+                "h": box.h,
+                "warning": bool(warnings.get(box.id)),
+            }
+            for box in project.boxes_on_page(self._doc_page_index)
+        ]
+        self.doc_view.set_page_data(
+            self._doc_page_index, scaled, logical_w, logical_h, boxes_info,
+            selected_id=self._doc_selected_id, origin=origin,
+        )
+        self.doc_view.resetTransform()
+        self.doc_view.fitInView(self.doc_view.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.doc_view.viewport().update()
+
+    # ---------------------------------------------------------------- 文字框列表与属性面板
+    def _refresh_box_list(self):
+        project = self.doc_project
+        self.listWidget_boxes.blockSignals(True)
+        self.listWidget_boxes.clear()
+        if project is not None:
+            for box in project.boxes:
+                count = len("".join(box.text.split()))
+                item_text = f"{box.name}  ·  第 {box.page + 1} 页  ·  {count} 字"
+                from PySide6.QtWidgets import QListWidgetItem
+
+                item = QListWidgetItem(item_text)
+                item.setData(Qt.ItemDataRole.UserRole, box.id)
+                self.listWidget_boxes.addItem(item)
+                if box.id == self._doc_selected_id:
+                    self.listWidget_boxes.setCurrentItem(item)
+            self.label_doc_box_count.setText(f"共 {len(project.boxes)} 个")
+        else:
+            self.label_doc_box_count.setText("共 0 个")
+        self.listWidget_boxes.blockSignals(False)
+
+    def _update_box_list_item(self, box):
+        project = self.doc_project
+        if project is None:
+            return
+        for row in range(self.listWidget_boxes.count()):
+            item = self.listWidget_boxes.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == box.id:
+                count = len("".join(box.text.split()))
+                item.setText(f"{box.name}  ·  第 {box.page + 1} 页  ·  {count} 字")
+                break
+
+    def _load_box_to_panel(self, box, reset_controls: bool = False):
+        self._doc_loading = True
+        try:
+            has = box is not None
+            for widget in (
+                self.textEdit_box_text,
+                self.combo_box_font,
+                self.combo_box_align,
+                self.combo_box_color,
+                self.spin_box_font_size,
+                self.spin_box_line_spacing,
+                self.spin_box_indent,
+                self.checkBox_box_autofit,
+            ):
+                widget.setEnabled(has)
+            if not has:
+                self.textEdit_box_text.blockSignals(True)
+                self.textEdit_box_text.clear()
+                self.textEdit_box_text.blockSignals(False)
+                self.textEdit_box_text.setPlaceholderText(
+                    "先在左侧页面上拖拽框选一个文字框，然后在这里输入要手写的内容…"
+                )
+                self.label_box_editor_title.setText("文字框内容（选中文字框后在此输入）")
+                if reset_controls:
+                    self.combo_box_color.setCurrentText("蓝黑")
+                    self.spin_box_font_size.setValue(20)
+                    self.spin_box_line_spacing.setValue(30)
+                    self.spin_box_indent.setValue(2)
+                    self.checkBox_box_autofit.setChecked(True)
+                    self.combo_box_align.setCurrentIndex(0)
+                return
+            self.label_box_editor_title.setText(f"文字框内容 · {box.name}（第 {box.page + 1} 页）")
+            self.textEdit_box_text.blockSignals(True)
+            self.textEdit_box_text.setPlainText(box.text)
+            self.textEdit_box_text.blockSignals(False)
+            font_name = box.font
+            index = 0
+            if font_name:
+                for i, name in enumerate(self.ttf_names):
+                    if name == font_name or font_name.lower() in name.lower():
+                        index = i
+                        break
+            else:
+                index = max(0, self.combo_ttf.currentIndex())
+            self.combo_box_font.setCurrentIndex(min(index, max(0, self.combo_box_font.count() - 1)))
+            self.spin_box_font_size.setValue(max(6, int(box.font_size)))
+            self.spin_box_line_spacing.setValue(max(6, int(box.line_spacing)))
+            align_index = {"left": 0, "center": 1, "right": 2}.get(box.align, 0)
+            self.combo_box_align.setCurrentIndex(align_index)
+            self.spin_box_indent.setValue(max(0, int(box.paragraph_indent)))
+            if box.text_color in self.basic_tools.font_color_dict:
+                self.combo_box_color.setCurrentText(box.text_color)
+            else:
+                self.combo_box_color.setCurrentText("蓝黑")
+            self.checkBox_box_autofit.setChecked(bool(box.auto_fit))
+        finally:
+            self._doc_loading = False
+
+    def _find_box(self, key: str | None):
+        if self.doc_project is None or not key:
+            return None
+        return self.doc_project.find_box(str(key))
+
+    def _select_box(self, box_id: str | None, focus_editor: bool = False):
+        self._doc_selected_id = box_id if box_id else None
+        self._refresh_box_list()
+        box = self._find_box(self._doc_selected_id)
+        self._load_box_to_panel(box)
+        self._set_doc_controls_enabled(self.doc_project is not None)
+        if box is None:
+            self.doc_view.set_selected(None)
+            self._doc_selected_id = None
+            return
+        self._doc_selected_id = box.id
+        if box.page != self._doc_page_index:
+            self._doc_page_index = box.page
+            self._sync_doc_nav()
+            self.refresh_document_preview()
+        else:
+            self.doc_view.set_selected(box.id)
+        if focus_editor:
+            self.textEdit_box_text.setFocus()
+            cursor = self.textEdit_box_text.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self.textEdit_box_text.setTextCursor(cursor)
+
+    def _on_box_list_row_changed(self, row: int):
+        if self._doc_loading or self._mode != "document":
+            return
+        if self.doc_project is None or row < 0:
+            return
+        item = self.listWidget_boxes.item(row)
+        if item is None:
+            return
+        box_id = item.data(Qt.ItemDataRole.UserRole)
+        if box_id == self._doc_selected_id:
+            return
+        self._select_box(str(box_id) if box_id else None)
+
+    def _on_box_props_changed(self, *args):
+        if self._doc_loading or self._mode != "document":
+            return
+        project = self.doc_project
+        if project is None:
+            return
+        box = self._find_box(self._doc_selected_id)
+        if box is None:
+            return
+        box.text = self.textEdit_box_text.toPlainText()
+        box.font = self.combo_box_font.currentText()
+        box.align = {0: "left", 1: "center", 2: "right"}.get(self.combo_box_align.currentIndex(), "left")
+        box.text_color = self.combo_box_color.currentText()
+        fs = int(self.spin_box_font_size.value())
+        ls = max(fs, int(self.spin_box_line_spacing.value()))
+        if ls != self.spin_box_line_spacing.value():
+            self._doc_loading = True
+            self.spin_box_line_spacing.setValue(ls)
+            self._doc_loading = False
+        box.font_size = fs
+        box.line_spacing = ls
+        box.paragraph_indent = int(self.spin_box_indent.value())
+        box.auto_fit = self.checkBox_box_autofit.isChecked()
+        self._update_box_list_item(box)
+        self._schedule_preview(delay=320)
+
+    def _on_canvas_box_selected(self, box_id: str):
+        if box_id == self._doc_selected_id:
+            return
+        self._select_box(box_id)
+
+    def _on_canvas_selection_cleared(self):
+        if self._doc_selected_id is None:
+            return
+        self._select_box(None)
+
+    def _on_canvas_box_created(self, page: int, x: float, y: float, w: float, h: float):
+        project = self.doc_project
+        if project is None:
+            return
+        font_name = ""
+        idx = self.combo_ttf.currentIndex()
+        if 0 <= idx < len(self.ttf_names):
+            font_name = self.ttf_names[idx]
+        try:
+            box = project.add_box(
+                page, x, y, w, h,
+                text="",
+                font=font_name,
+                font_size=20,
+                line_spacing=30,
+                word_spacing=0,
+                paragraph_indent=2,
+                align="left",
+                text_color="蓝黑",
+                padding=4,
+                auto_fit=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"创建文字框失败：{exc}", "error")
+            return
+        self._doc_selected_id = box.id
+        self._set_doc_controls_enabled(True)
+        self._select_box(box.id, focus_editor=True)
+        self.refresh_document_preview()
+        self.set_status(
+            f"已创建「{box.name}」· 在右侧输入文字，或到 AI 页签让 AI 按文档内容填写", "info"
+        )
+
+    def _on_canvas_box_modified(self, box_id: str, x: float, y: float, w: float, h: float):
+        project = self.doc_project
+        if project is None:
+            return
+        box = project.find_box(box_id)
+        if box is None:
+            return
+        pw, ph = project.page_size(box.page)
+        box.w = max(8.0, min(float(w), pw))
+        box.h = max(8.0, min(float(h), ph))
+        box.x = max(0.0, min(float(x), pw - box.w))
+        box.y = max(0.0, min(float(y), ph - box.h))
+        self._doc_selected_id = box.id
+        self.refresh_document_preview()
+        self.set_status(
+            f"「{box.name}」位置/大小已更新 · 第 {box.page + 1} 页 ({box.x:.0f}, {box.y:.0f}) {box.w:.0f}×{box.h:.0f}",
+            "info",
+        )
+
+    def _on_canvas_box_delete(self, box_id: str):
+        self._delete_box(box_id)
+
+    def _on_canvas_box_double_clicked(self, box_id: str):
+        self._select_box(box_id, focus_editor=True)
+
+    def _delete_box(self, box_id: str):
+        project = self.doc_project
+        if project is None:
+            return
+        box = project.find_box(box_id)
+        if box is None:
+            return
+        index = project.boxes.index(box)
+        project.remove_box(box.id)
+        if project.boxes:
+            neighbor = project.boxes[min(index, len(project.boxes) - 1)]
+            self._doc_selected_id = neighbor.id
+        else:
+            self._doc_selected_id = None
+        self._select_box(self._doc_selected_id)
+        if self._doc_selected_id and self.doc_project is not None:
+            selected = self._find_box(self._doc_selected_id)
+            if selected is not None and selected.page != self._doc_page_index:
+                self._doc_page_index = selected.page
+                self._sync_doc_nav()
+        self.refresh_document_preview()
+        self.set_status(f"已删除「{box.name}」", "info")
+
+    def delete_selected_box(self):
+        if self.doc_project is None:
+            self.set_status("请先导入 PDF 或 Word 文档", "error")
+            return
+        if not self._doc_selected_id:
+            self.set_status("请先选中要删除的文字框", "info")
+            return
+        self._delete_box(self._doc_selected_id)
+
+    def duplicate_selected_box(self):
+        project = self.doc_project
+        if project is None:
+            self.set_status("请先导入 PDF 或 Word 文档", "error")
+            return
+        source = self._find_box(self._doc_selected_id)
+        if source is None:
+            self.set_status("请先选中要复制的文字框", "info")
+            return
+        pw, ph = project.page_size(source.page)
+        new_x = min(source.x + 12.0, max(0.0, pw - source.w))
+        new_y = min(source.y + 12.0, max(0.0, ph - source.h))
+        new_box = project.add_box(
+            source.page, new_x, new_y, source.w, source.h,
+            text=source.text,
+            font=source.font,
+            font_size=source.font_size,
+            line_spacing=source.line_spacing,
+            word_spacing=source.word_spacing,
+            paragraph_indent=source.paragraph_indent,
+            align=source.align,
+            text_color=source.text_color,
+            padding=source.padding,
+            auto_fit=source.auto_fit,
+            name=f"{source.name} 副本",
+        )
+        self._select_box(new_box.id)
+        self.refresh_document_preview()
+        self.set_status(f"已复制为「{new_box.name}」", "info")
+
+    def reroll_selected_box(self):
+        box = self._find_box(self._doc_selected_id)
+        if box is None:
+            self.set_status("请先选中文字框", "info")
+            return
+        box.seed = int(time.time_ns() % (2**31))
+        self.refresh_document_preview()
+        self.set_status(f"「{box.name}」已更换手写笔迹", "info")
+
+    def load_boxes_json(self):
+        project = self.doc_project
+        if project is None:
+            self.set_status("请先导入 PDF 或 Word 文档，再加载文字框配置", "error")
+            return False
+        default_dir = str(Path(__file__).resolve().parent / "examples")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载文字框配置", default_dir, "文字框配置 (*.json);;所有文件 (*)"
+        )
+        if not path:
+            return False
+        return self.load_boxes_file(path)
+
+    def load_boxes_file(self, path: str) -> bool:
+        project = self.doc_project
+        if project is None:
+            self.set_status("请先导入 PDF 或 Word 文档", "error")
+            return False
+        try:
+            project.load_state(path)
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"加载文字框配置失败：{exc}", "error")
+            return False
+        self._doc_selected_id = None
+        self._doc_page_index = 0
+        self._select_box(project.boxes[0].id if project.boxes else None)
+        self._refresh_box_list()
+        self._sync_doc_nav()
+        self.refresh_document_preview()
+        self.set_status(
+            f"已加载文字框配置：{Path(path).name} · 共 {len(project.boxes)} 个文字框 · 可继续绘制、修改或让 AI 填写", "success"
+        )
+        return True
+
+    def save_boxes_json(self):
+        project = self.doc_project
+        if project is None:
+            self.set_status("请先导入 PDF 或 Word 文档", "error")
+            return False
+        default_name = str(Path(self.output_root) / f"{Path(project.path).stem}_boxes.json")
+        path, _ = QFileDialog.getSaveFileName(self, "保存文字框配置", default_name, "文字框配置 (*.json)")
+        if not path:
+            return False
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            project.save_state(path)
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"保存文字框配置失败：{exc}", "error")
+            return False
+        self.set_status(f"文字框配置已保存：{path}", "success")
+        return True
+
+    # ---------------------------------------------------------------- 文档导出
+    def _doc_formats(self) -> list[str]:
+        formats: list[str] = []
+        if self.checkBox_doc_png.isChecked():
+            formats.append("png")
+        if self.checkBox_doc_pdf.isChecked():
+            formats.append("pdf")
+        return formats
+
+    def export_document(self):
+        project = self.doc_project
+        if project is None:
+            self.set_status("请先导入 PDF 或 Word 文档", "error")
+            return
+        if self._doc_worker is not None and self._doc_worker.isRunning():
+            return
+        formats = self._doc_formats()
+        if not formats:
+            self.set_status("请至少选择一种导出格式（PNG / PDF）", "error")
+            return
+        scale = float(self.combo_doc_scale.currentData() or 2.0)
+        style_params = self.collect_params()
+        self.pushButton_doc_export.setEnabled(False)
+        self.pushButton_doc_export.setText("正在合成…")
+        self.set_status("正在预渲染文档页面底图…", "busy")
+        from PySide6.QtGui import QCursor
+
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        try:
+            for index in range(project.page_count()):
+                project.render_base_page(index, scale)
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self.pushButton_doc_export.setEnabled(True)
+            self.pushButton_doc_export.setText("🖋 导出手写文档")
+            self.set_status(f"导出失败：{exc}", "error")
+            return
+        QApplication.restoreOverrideCursor()
+        prefix = Path(project.path).stem or "document"
+        self._doc_worker = DocExportWorker(
+            project, formats, scale, self.output_root, style_params, prefix=prefix, parent=self
+        )
+        self._doc_worker.progress.connect(self._on_doc_export_progress)
+        self._doc_worker.succeeded.connect(self._on_doc_export_succeeded)
+        self._doc_worker.failed.connect(self._on_doc_export_failed)
+        self._doc_worker.start()
+
+    def _on_doc_export_progress(self, page: int):
+        total = self.doc_project.page_count() if self.doc_project is not None else 0
+        self.set_status(f"正在合成第 {page}/{total} 页手写内容…", "busy")
+
+    def _restore_doc_export_button(self):
+        self.pushButton_doc_export.setEnabled(self.doc_project is not None)
+        self.pushButton_doc_export.setText("🖋 导出手写文档")
+
+    def _on_doc_export_succeeded(self, result: dict):
+        self._doc_last_result = result
+        self._restore_doc_export_button()
+        message = (
+            f"手写文档导出完成 · {result['pages']} 页 · 文字框 {result['boxes']} 个\n输出目录：{result['dir']}"
+        )
+        warnings = result.get("warnings") or []
+        if warnings:
+            message += "\n提示：" + "；".join(warnings[:2])
+        self.set_status(message, "success")
+
+    def _on_doc_export_failed(self, message: str):
+        self._restore_doc_export_button()
+        self.set_status(f"导出失败：{message}", "error")
+
+    def open_document_output_dir(self):
+        target = self.output_root
+        if self._doc_last_result and Path(str(self._doc_last_result.get("dir", ""))).exists():
+            target = str(self._doc_last_result["dir"])
+        Path(target).mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    # ---------------------------------------------------------------- 拖放文件
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (".pdf", ".docx", ".doc", ".txt", ".md"):
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return super().dropEvent(event)
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            file_path = Path(url.toLocalFile())
+            suffix = file_path.suffix.lower()
+            if suffix in (".pdf", ".docx", ".doc"):
+                self.load_document(str(file_path))
+                event.acceptProposedAction()
+                return
+            if suffix in (".txt", ".md"):
+                raw = file_path.read_bytes()
+                text = None
+                for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+                    try:
+                        text = raw.decode(encoding)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if text is None:
+                    text = raw.decode("utf-8", errors="replace")
+                self.textEdit_main.setPlainText(text)
+                self._switch_mode("handwrite")
+                self.set_status(f"已导入文本 {file_path.name}", "info")
+                event.acceptProposedAction()
+                return
+        self.set_status("仅支持拖入 .pdf / .docx 文档，或 .txt / .md 文本", "error")
 
     # ================================================================ 导出
     def _export_formats(self) -> list[str]:
@@ -744,6 +1581,17 @@ class Windows(QDialog, Ui_Form):
             for key, value in sigma_values.items():
                 if value is not None:
                     widgets[key].setValue(float(value))
+            for key, widget in (
+                ("slant", self.spin_slant),
+                ("baseline_sigma", self.spin_baseline_sigma),
+                ("line_theta_sigma", self.spin_line_theta_sigma),
+                ("ink_variation", self.spin_ink_variation),
+                ("ink_weight", self.spin_ink_weight),
+                ("clarity", self.spin_clarity),
+            ):
+                value = getattr(config, key, None)
+                if value is not None:
+                    widget.setValue(float(value))
             # 预设联动
             self._sync_presets_after_load()
             if config.export_png is not None:
@@ -853,10 +1701,13 @@ class Windows(QDialog, Ui_Form):
         self._append_ai_log("assistant", final_text)
         self.pushButton_ai_send.setEnabled(True)
         self.pushButton_ai_send.setText("发送  Ctrl+Enter")
+        # 取消 AI 修改控件时排队的延迟刷新，避免稍后覆盖“AI 已完成操作”状态
+        self.preview_timer.stop()
         self.refresh_preview()
         self.set_status("AI 已完成操作", "success")
 
     def _on_ai_failed(self, message: str):
+        self.preview_timer.stop()
         self._append_ai_log("error", f"AI 调用失败：{message}")
         self.pushButton_ai_send.setEnabled(True)
         self.pushButton_ai_send.setText("发送  Ctrl+Enter")
@@ -895,11 +1746,19 @@ class Windows(QDialog, Ui_Form):
                 "perturb_x_sigma": round(float(params["default_perturb_x_sigma"]), 4),
                 "perturb_y_sigma": round(float(params["default_perturb_y_sigma"]), 4),
                 "perturb_theta_sigma": round(float(params["default_perturb_theta_sigma"]), 4),
+                "slant": round(float(params["default_slant"]), 3),
+                "baseline_sigma": round(float(params["default_baseline_sigma"]), 3),
+                "line_theta_sigma": round(float(params["default_line_theta_sigma"]), 4),
+                "ink_variation": round(float(params["default_ink_variation"]), 3),
+                "ink_weight": round(float(params["default_ink_weight"]), 3),
+                "clarity": round(float(params["default_clarity"]), 3),
                 "rate": params["rate"],
                 "seed": self._ai_effective_seed(),
                 "style_preset": self.combo_style_preset.currentText(),
                 "paper_preset": self.combo_paper_preset.currentText(),
             },
+            "mode": self._mode,
+            "document": self._ai_document_summary(),
             "fonts": list(self.ttf_names),
             "paper_presets": {k: list(v) for k, v in self.basic_tools.paper_preset_dict.items() if v},
             "style_presets": {
@@ -928,6 +1787,16 @@ class Windows(QDialog, Ui_Form):
                 result = self._ai_set_config(args)
             elif name == "export":
                 result = self._ai_export(args)
+            elif name == "list_document_boxes":
+                result = self._ai_list_boxes(args)
+            elif name == "set_box_text":
+                result = self._ai_set_box_text(args)
+            elif name == "create_box":
+                result = self._ai_create_box(args)
+            elif name == "delete_box":
+                result = self._ai_delete_box(args)
+            elif name == "export_document":
+                result = self._ai_export_document(args)
             else:
                 result = {"ok": False, "error": f"未知工具：{name}"}
         except Exception as exc:  # noqa: BLE001
@@ -980,6 +1849,7 @@ class Windows(QDialog, Ui_Form):
             "margin_top", "margin_bottom", "margin_left", "margin_right", "paragraph_indent",
             "background_style", "text_color", "background_color", "line_spacing_sigma", "font_size_sigma",
             "word_spacing_sigma", "perturb_x_sigma", "perturb_y_sigma", "perturb_theta_sigma", "rate", "seed",
+            "slant", "baseline_sigma", "line_theta_sigma", "ink_variation", "ink_weight", "clarity",
         }
         unknown = [key for key in args if key not in allowed]
         if unknown:
@@ -1085,6 +1955,29 @@ class Windows(QDialog, Ui_Form):
                 plan["rate"] = rate
             if "seed" in args and args["seed"] is not None:
                 plan["seed"] = check_int("seed", 0, 2**31 - 1)
+            if "slant" in args and args["slant"] is not None:
+                value = args["slant"]
+                if isinstance(value, bool):
+                    raise ValueError("slant 必须是数字")
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    raise ValueError("slant 必须是数字") from None
+                if not -0.5 <= number <= 0.5:
+                    raise ValueError("slant 超出范围（-0.5~0.5）")
+                plan["slant"] = number
+            for key, maximum in (
+                ("baseline_sigma", 20.0),
+                ("line_theta_sigma", 0.05),
+                ("ink_variation", 0.45),
+                ("ink_weight", 3.0),
+                ("clarity", 2.0),
+            ):
+                if key in args and args[key] is not None:
+                    value = to_float(key)
+                    if value > maximum:
+                        raise ValueError(f"{key} 超出范围（0~{maximum}）")
+                    plan[key] = value
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1135,6 +2028,16 @@ class Windows(QDialog, Ui_Form):
                     break
         if "seed" in plan:
             self.lineEdit_seed.setText(str(plan["seed"]))
+        for key, widget in (
+            ("slant", self.spin_slant),
+            ("baseline_sigma", self.spin_baseline_sigma),
+            ("line_theta_sigma", self.spin_line_theta_sigma),
+            ("ink_variation", self.spin_ink_variation),
+            ("ink_weight", self.spin_ink_weight),
+            ("clarity", self.spin_clarity),
+        ):
+            if key in plan:
+                widget.setValue(plan[key])
         if "font_index" in plan or any(k.endswith("_sigma") for k in plan):
             self._sync_presets_after_load()
         self.refresh_preview()
@@ -1192,11 +2095,331 @@ class Windows(QDialog, Ui_Form):
         self.set_status(f"导出失败：{message}", "error")
         return {"ok": False, "error": message}
 
+    # ================================================================ AI 文档填充工具
+    def _ai_document_summary(self) -> dict | None:
+        project = self.doc_project
+        if project is None:
+            return None
+        return {
+            "source": Path(project.path).name,
+            "kind": project.kind,
+            "pages": project.page_count(),
+            "page_size": [round(project.page_size(0)[0], 1), round(project.page_size(0)[1], 1)],
+            "current_page": self._doc_page_index,
+            "box_count": len(project.boxes),
+            "selected_box": self._doc_selected_id,
+            "preview_scale": PREVIEW_SCALE,
+            "export_scale": float(self.combo_doc_scale.currentData() or 2.0),
+            "output_root": self.output_root,
+        }
+
+    def _ai_box_to_dict(self, box) -> dict:
+        style_params = self.collect_params()
+        try:
+            _fs, _ls, fits = fit_box_font(box, style_params)
+        except Exception:  # noqa: BLE001
+            fits = True
+        return {
+            "id": box.id,
+            "name": box.name,
+            "page": box.page,
+            "x": round(box.x, 1),
+            "y": round(box.y, 1),
+            "w": round(box.w, 1),
+            "h": round(box.h, 1),
+            "text": box.text,
+            "font": box.font,
+            "font_size": box.font_size,
+            "line_spacing": box.line_spacing,
+            "align": box.align,
+            "paragraph_indent": box.paragraph_indent,
+            "text_color": box.text_color,
+            "auto_fit": box.auto_fit,
+            "fits": fits,
+        }
+
+    def _ai_require_project(self) -> tuple[DocumentProject | None, dict | None]:
+        if self.doc_project is None:
+            return None, {
+                "ok": False,
+                "error": "当前尚未导入文档。请叫用户在界面点击「📄 导入 PDF / Word」导入 .pdf 或 .docx 文件后再操作文字框",
+            }
+        return self.doc_project, None
+
+    @staticmethod
+    def _ai_box_key(args: dict) -> str:
+        for key in ("box_id", "id", "box", "name"):
+            if args.get(key) is not None and str(args[key]).strip():
+                return str(args[key]).strip()
+        return ""
+
+    def _ai_box_not_found(self, key: str) -> dict:
+        project = self.doc_project
+        items = []
+        if project is not None:
+            items = [f"{b.id}（{b.name}，第{b.page + 1}页）" for b in project.boxes]
+        return {
+            "ok": False,
+            "error": f"找不到文字框：{key}；现有文字框：{'、'.join(items) if items else '暂无'}。可先用 list_document_boxes 查看或 create_box 新建",
+        }
+
+    def _ai_sync_doc_ui(self, select_id: str | None = None):
+        project = self.doc_project
+        if project is None:
+            return
+        if select_id is not None:
+            self._doc_selected_id = select_id
+        if self._doc_selected_id and project.find_box(self._doc_selected_id) is None:
+            self._doc_selected_id = None
+        box = project.find_box(self._doc_selected_id) if self._doc_selected_id else None
+        if box is not None:
+            self._doc_page_index = box.page
+        if self._mode != "document":
+            self._mode = "document"
+            self.pushButton_mode_handwrite.setChecked(False)
+            self.pushButton_mode_document.setChecked(True)
+            self.preview_stack.setCurrentIndex(1)
+            self.panel_stack.setCurrentIndex(1)
+        self._set_doc_controls_enabled(True)
+        self._refresh_box_list()
+        self._load_box_to_panel(box)
+        self._sync_doc_nav()
+        self.refresh_document_preview()
+
+    def _ai_list_boxes(self, args: dict) -> dict:
+        project, error = self._ai_require_project()
+        if error:
+            return error
+        return {
+            "ok": True,
+            "document": self._ai_document_summary(),
+            "boxes": [self._ai_box_to_dict(box) for box in project.boxes],
+            "fonts": list(self.ttf_names),
+            "colors": list(self.basic_tools.font_color_dict.keys()),
+            "aligns": ["left", "center", "right"],
+        }
+
+    def _ai_set_box_text(self, args: dict) -> dict:
+        project, error = self._ai_require_project()
+        if error:
+            return error
+        key = self._ai_box_key(args)
+        if not key:
+            return {"ok": False, "error": "缺少 box_id（或 name），请先用 list_document_boxes 查看文字框 id 与名称"}
+        box = project.find_box(key)
+        if box is None:
+            return self._ai_box_not_found(key)
+        if "text" not in args or not isinstance(args.get("text"), str):
+            return {"ok": False, "error": "text 必须是字符串（要写入手写文字框的内容，支持用 \\n 分段）"}
+        applied: dict = {}
+        try:
+            if "font_size" in args and args["font_size"] is not None:
+                size = int(args["font_size"])
+                if not 6 <= size <= 200:
+                    raise ValueError("font_size 超出范围（6~200）")
+                box.font_size = size
+                applied["font_size"] = size
+            if "line_spacing" in args and args["line_spacing"] is not None:
+                spacing = int(args["line_spacing"])
+                if not 6 <= spacing <= 400:
+                    raise ValueError("line_spacing 超出范围（6~400）")
+                box.line_spacing = max(spacing, int(box.font_size))
+                applied["line_spacing"] = box.line_spacing
+            elif "font_size" in applied and box.line_spacing < box.font_size:
+                box.line_spacing = box.font_size
+            if "align" in args and args["align"] is not None:
+                align_map = {
+                    "left": "left", "center": "center", "right": "right",
+                    "左": "left", "居中": "center", "右": "right",
+                    "左对齐": "left", "右对齐": "right",
+                }
+                align = align_map.get(str(args["align"]).strip().lower())
+                if align is None:
+                    raise ValueError("align 只能是 left / center / right")
+                box.align = align
+                applied["align"] = align
+            if "paragraph_indent" in args and args["paragraph_indent"] is not None:
+                indent = int(args["paragraph_indent"])
+                if not 0 <= indent <= 8:
+                    raise ValueError("paragraph_indent 超出范围（0~8）")
+                box.paragraph_indent = indent
+                applied["paragraph_indent"] = indent
+            if "text_color" in args and args["text_color"] is not None:
+                color = str(args["text_color"]).strip()
+                if color not in self.basic_tools.font_color_dict:
+                    raise ValueError(f"未知字体颜色：{color}，可选：{' / '.join(self.basic_tools.font_color_dict.keys())}")
+                box.text_color = color
+                applied["text_color"] = color
+            if "font" in args and args["font"] is not None:
+                wanted = str(args["font"]).strip()
+                if wanted:
+                    matched = None
+                    if wanted in self.ttf_names:
+                        matched = wanted
+                    else:
+                        for name in self.ttf_names:
+                            if wanted.lower() in name.lower() or name.lower() in wanted.lower():
+                                matched = name
+                                break
+                    if matched is None:
+                        raise ValueError(f"找不到字体：{wanted}，可用字体：{'、'.join(self.ttf_names)}")
+                    box.font = matched
+                    applied["font"] = matched
+                else:
+                    box.font = ""
+                    applied["font"] = ""
+            if "auto_fit" in args and args["auto_fit"] is not None:
+                box.auto_fit = bool(args["auto_fit"])
+                applied["auto_fit"] = box.auto_fit
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        box.text = str(args["text"])
+        applied["text_length"] = len(box.text)
+        self._ai_sync_doc_ui(select_id=box.id)
+        return {"ok": True, "box": self._ai_box_to_dict(box), "applied": applied}
+
+    def _ai_create_box(self, args: dict) -> dict:
+        project, error = self._ai_require_project()
+        if error:
+            return error
+        try:
+            page = int(args.get("page", 0) or 0)
+            if not 0 <= page < project.page_count():
+                raise ValueError(f"page 超出范围（0~{project.page_count() - 1}）")
+            for key in ("x", "y", "w", "h"):
+                if args.get(key) is None:
+                    raise ValueError(f"缺少参数 {key}（单位为页面逻辑像素，页面宽高: {self._ai_document_summary()['page_size']}）")
+            x = float(args["x"])
+            y = float(args["y"])
+            w = float(args["w"])
+            h = float(args["h"])
+            if w < 8 or h < 8:
+                raise ValueError("w 和 h 必须大于等于 8 像素")
+            text = args.get("text", "")
+            if not isinstance(text, str):
+                raise ValueError("text 必须是字符串")
+            font = ""
+            if args.get("font") is not None and str(args["font"]).strip():
+                wanted = str(args["font"]).strip()
+                matched = None
+                if wanted in self.ttf_names:
+                    matched = wanted
+                else:
+                    for name in self.ttf_names:
+                        if wanted.lower() in name.lower() or name.lower() in wanted.lower():
+                            matched = name
+                            break
+                if matched is None:
+                    raise ValueError(f"找不到字体：{wanted}，可用字体：{'、'.join(self.ttf_names)}")
+                font = matched
+            font_size = int(args.get("font_size", 20) or 20)
+            if not 6 <= font_size <= 200:
+                raise ValueError("font_size 超出范围（6~200）")
+            line_spacing = int(args.get("line_spacing", max(font_size, int(font_size * 1.5))) or max(font_size, int(font_size * 1.5)))
+            if not 6 <= line_spacing <= 400:
+                raise ValueError("line_spacing 超出范围（6~400）")
+            line_spacing = max(line_spacing, font_size)
+            align_map = {"left": "left", "center": "center", "right": "right", "左": "left", "居中": "center", "右": "right"}
+            align = align_map.get(str(args.get("align", "left")).strip().lower())
+            if align is None:
+                raise ValueError("align 只能是 left / center / right")
+            indent = int(args.get("paragraph_indent", 2))
+            if not 0 <= indent <= 8:
+                raise ValueError("paragraph_indent 超出范围（0~8）")
+            color = str(args.get("text_color", "蓝黑")).strip()
+            if color not in self.basic_tools.font_color_dict:
+                raise ValueError(f"未知字体颜色：{color}，可选：{' / '.join(self.basic_tools.font_color_dict.keys())}")
+            auto_fit = bool(args.get("auto_fit", True))
+            name = args.get("name")
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        kwargs = dict(
+            text=text, font=font, font_size=font_size, line_spacing=line_spacing,
+            word_spacing=0, paragraph_indent=indent, align=align, text_color=color,
+            padding=4, auto_fit=auto_fit,
+        )
+        if name:
+            kwargs["name"] = str(name)
+        box = project.add_box(page, x, y, w, h, **kwargs)
+        self._ai_sync_doc_ui(select_id=box.id)
+        return {"ok": True, "box": self._ai_box_to_dict(box)}
+
+    def _ai_delete_box(self, args: dict) -> dict:
+        project, error = self._ai_require_project()
+        if error:
+            return error
+        key = self._ai_box_key(args)
+        if not key:
+            return {"ok": False, "error": "缺少 box_id（或 name），请先用 list_document_boxes 查看"}
+        box = project.find_box(key)
+        if box is None:
+            return self._ai_box_not_found(key)
+        removed = {"id": box.id, "name": box.name, "page": box.page}
+        index = project.boxes.index(box)
+        project.remove_box(box.id)
+        if project.boxes:
+            neighbor = project.boxes[min(index, len(project.boxes) - 1)]
+            self._doc_selected_id = neighbor.id
+        else:
+            self._doc_selected_id = None
+        self._ai_sync_doc_ui()
+        return {"ok": True, "deleted": removed, "remaining": len(project.boxes)}
+
+    def _ai_export_document(self, args: dict) -> dict:
+        project, error = self._ai_require_project()
+        if error:
+            return error
+        formats = args.get("formats") or ["png", "pdf"]
+        if isinstance(formats, str):
+            formats = [item.strip() for item in formats.split(",") if item.strip()]
+        valid = {"png", "pdf", "long"}
+        if not isinstance(formats, list) or not formats or any(str(f) not in valid for f in formats):
+            return {"ok": False, "error": "formats 必须是数组且元素只能是 png / pdf / long"}
+        formats = [str(f) for f in formats]
+        try:
+            scale = float(args.get("scale", float(self.combo_doc_scale.currentData() or 2.0)) or 2.0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "scale 必须是数字"}
+        if not 1.0 <= scale <= 4.0:
+            return {"ok": False, "error": "scale 超出范围（1~4）"}
+        prefix = str(args.get("prefix") or Path(project.path).stem or "document")
+        self.set_status("AI 正在导出文档，请稍候…", "busy")
+        try:
+            result = project.export(
+                self.output_root,
+                formats=formats,
+                scale=scale,
+                style_params=self.collect_params(),
+                prefix=prefix,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"导出失败：{exc}", "error")
+            return {"ok": False, "error": str(exc)}
+        self._doc_last_result = result
+        self.set_status(
+            f"手写文档导出完成 · {result['pages']} 页 · 文字框 {result['boxes']} 个 · 输出目录：{result['dir']}",
+            "success",
+        )
+        return {
+            "ok": True,
+            "dir": str(result["dir"]),
+            "pages": result["pages"],
+            "boxes": result["boxes"],
+            "png": [str(p) for p in result["png"]],
+            "pdf": str(result["pdf"]) if result["pdf"] else None,
+            "long_image": str(result["long_image"]) if result["long_image"] else None,
+            "warnings": result.get("warnings") or [],
+        }
+
     def closeEvent(self, event):
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(5000)
+        if self._doc_worker is not None and self._doc_worker.isRunning():
+            self._doc_worker.wait(5000)
         if self._ai_worker is not None and self._ai_worker.isRunning():
             self._ai_worker.wait(5000)
+        if self.doc_project is not None:
+            self.doc_project.close()
         self.preview_generator.template = None
         event.accept()
 

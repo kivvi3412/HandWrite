@@ -49,6 +49,13 @@ class Config:
     perturb_x_sigma = _Field("perturb_x_sigma")
     perturb_y_sigma = _Field("perturb_y_sigma")
     perturb_theta_sigma = _Field("perturb_theta_sigma")
+    # 真人笔迹增强
+    slant = _Field("slant")
+    baseline_sigma = _Field("baseline_sigma")
+    line_theta_sigma = _Field("line_theta_sigma")
+    ink_variation = _Field("ink_variation")
+    ink_weight = _Field("ink_weight")
+    clarity = _Field("clarity")
     # 其他
     seed = _Field("seed")
     paragraph_indent = _Field("paragraph_indent")

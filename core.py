@@ -6,9 +6,10 @@ import random
 import time
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
-from handright import LayoutError, Template, handwrite
+from PIL import Image, ImageDraw
+from handright import LayoutError
 
+from handwriting import render_handwriting
 from tools import BasicTools
 
 DEFAULT_PARAMS = {
@@ -30,8 +31,15 @@ DEFAULT_PARAMS = {
     "default_perturb_x_sigma": 1,  # 默认笔画横向偏移随机扰动 px
     "default_perturb_y_sigma": 1,  # 默认笔画纵向偏移随机扰动 px
     "default_perturb_theta_sigma": 0.05,  # 默认笔画旋转偏移随机扰动 rad
-    "default_start_chars": "“（[<",  # 特定字符提前换行，防止出现在行尾
-    "default_end_chars": "，。",  # 防止特定字符因排版算法的自动换行而出现在行首
+    # ---- v2.2 真人笔迹增强 ----
+    "default_slant": 0.10,  # 逐字右倾程度（弧度，0 为直立，0.10 约 5.7°）
+    "default_baseline_sigma": 1.5,  # 整行基线上下漂移（px）
+    "default_line_theta_sigma": 0.004,  # 整行倾斜斜率扰动（弧度）
+    "default_ink_variation": 0.08,  # 墨色浓淡变化（0~0.45）
+    "default_ink_weight": 0.15,  # 笔画加粗（逻辑 px，0 为原始粗细）
+    "default_clarity": 1.0,  # 清晰度增强强度（0~2，0 为关闭锐化）
+    "default_start_chars": "“（[<《「『【",  # 特定字符提前换行，防止出现在行尾
+    "default_end_chars": "，。、；：？！）】》」』”’…—",  # 防止特定字符因排版算法的自动换行而出现在行首
     "default_background": (0, 0, 0, 0),  # 默认背景颜色 (透明)
     "default_fill": (0, 0, 0, 255),  # 默认字体填充颜色 (黑色)
     "default_seed": None,  # 随机种子：None 表示每次随机；整数表示可复现
@@ -63,6 +71,13 @@ CONFIG_TO_PARAM = {
     "seed": "default_seed",
     "paragraph_indent": "default_paragraph_indent",
     "background_style": "default_background_style",
+    # v2.2 真人笔迹增强
+    "slant": "default_slant",
+    "baseline_sigma": "default_baseline_sigma",
+    "line_theta_sigma": "default_line_theta_sigma",
+    "ink_variation": "default_ink_variation",
+    "ink_weight": "default_ink_weight",
+    "clarity": "default_clarity",
 }
 
 _LAYOUT_ERROR_HINTS = {
@@ -135,6 +150,8 @@ def validate_params(p) -> list[str]:
         "default_perturb_x_sigma",
         "default_perturb_y_sigma",
         "default_perturb_theta_sigma",
+        "default_baseline_sigma",
+        "default_line_theta_sigma",
     ):
         try:
             if float(p[key]) < 0:
@@ -143,6 +160,30 @@ def validate_params(p) -> list[str]:
         except (TypeError, ValueError):
             errors.append("扰动参数必须是数字")
             break
+    try:
+        slant = float(p["default_slant"])
+        if not -0.5 <= slant <= 0.5:
+            errors.append("倾斜度超出范围（-0.5 ~ 0.5 弧度）")
+    except (TypeError, ValueError, KeyError):
+        errors.append("倾斜度必须是数字")
+    try:
+        ink_variation = float(p["default_ink_variation"])
+        if not 0 <= ink_variation <= 0.45:
+            errors.append("墨色变化超出范围（0 ~ 0.45）")
+    except (TypeError, ValueError, KeyError):
+        errors.append("墨色变化必须是数字")
+    try:
+        ink_weight = float(p["default_ink_weight"])
+        if not 0 <= ink_weight <= 3:
+            errors.append("笔画粗细超出范围（0 ~ 3 px）")
+    except (TypeError, ValueError, KeyError):
+        errors.append("笔画粗细必须是数字")
+    try:
+        clarity = float(p["default_clarity"])
+        if not 0 <= clarity <= 2:
+            errors.append("清晰度增强超出范围（0 ~ 2）")
+    except (TypeError, ValueError, KeyError):
+        errors.append("清晰度增强必须是数字")
     try:
         if float(p["default_font_size_sigma"]) * 4 >= font_size:
             errors.append("字体大小扰动过大（应小于字体大小的 1/4），请调小扰动或调大字体")
@@ -210,27 +251,8 @@ class handwrite_generator(object):
         errors = self.validate_params()
         if errors:
             raise ValueError("；".join(errors))
-        p = self.template_params
-        rate = int(p["rate"])
-        self.template = Template(
-            background=self._build_background(rate),
-            font=ImageFont.truetype(str(p["default_font"]), size=int(p["default_font_size"]) * rate),
-            line_spacing=int(p["default_line_spacing"]) * rate,
-            fill=tuple(p["default_fill"]),
-            left_margin=int(p["default_left_margin"]) * rate,
-            top_margin=int(p["default_top_margin"]) * rate,
-            right_margin=int(p["default_right_margin"]) * rate,
-            bottom_margin=int(p["default_bottom_margin"]) * rate,
-            word_spacing=int(p["default_word_spacing"]) * rate,
-            line_spacing_sigma=float(p["default_line_spacing_sigma"]) * rate,
-            font_size_sigma=float(p["default_font_size_sigma"]) * rate,
-            word_spacing_sigma=float(p["default_word_spacing_sigma"]) * rate,
-            start_chars=str(p["default_start_chars"]),
-            end_chars=str(p["default_end_chars"]),
-            perturb_x_sigma=float(p["default_perturb_x_sigma"]),
-            perturb_y_sigma=float(p["default_perturb_y_sigma"]),
-            perturb_theta_sigma=float(p["default_perturb_theta_sigma"]),
-        )
+        # 增强引擎不再需要 handright 的 Template 对象；保留属性以兼容旧代码
+        self.template = self.template_params
         return self.template
 
     # ------------------------------------------------------------------ 文本
@@ -273,15 +295,48 @@ class handwrite_generator(object):
             seed = random.SystemRandom().randrange(0, 2**31)
         seed = int(seed)
         self.last_seed = seed
+        p = self.template_params
+        rate = int(p["rate"])
         try:
-            page_iter = handwrite(processed, self.template, seed=seed)
-            images: list[Image.Image] = []
-            for image in page_iter:
-                images.append(image)
-                if progress is not None:
-                    progress(len(images))
+            result = render_handwriting(
+                processed,
+                width=int(p["default_paper_x"]),
+                height=int(p["default_paper_y"]),
+                font_path=str(p["default_font"]),
+                font_size=int(p["default_font_size"]),
+                line_spacing=int(p["default_line_spacing"]),
+                fill=tuple(p["default_fill"]),
+                word_spacing=int(p["default_word_spacing"]),
+                rate=rate,
+                seed=seed,
+                margins=(
+                    int(p["default_top_margin"]),
+                    int(p["default_right_margin"]),
+                    int(p["default_bottom_margin"]),
+                    int(p["default_left_margin"]),
+                ),
+                line_spacing_sigma=float(p["default_line_spacing_sigma"]),
+                font_size_sigma=float(p["default_font_size_sigma"]),
+                word_spacing_sigma=float(p["default_word_spacing_sigma"]),
+                perturb_x_sigma=float(p["default_perturb_x_sigma"]),
+                perturb_y_sigma=float(p["default_perturb_y_sigma"]),
+                perturb_theta_sigma=float(p["default_perturb_theta_sigma"]),
+                slant=float(p.get("default_slant", 0.10)),
+                baseline_sigma=float(p.get("default_baseline_sigma", 1.5)),
+                line_theta_sigma=float(p.get("default_line_theta_sigma", 0.004)),
+                ink_variation=float(p.get("default_ink_variation", 0.08)),
+                ink_weight=float(p.get("default_ink_weight", 0.15)),
+                clarity=float(p.get("default_clarity", 1.0)),
+                start_chars=str(p["default_start_chars"]),
+                end_chars=str(p["default_end_chars"]),
+                background_image=self._build_background(rate),
+            )
         except LayoutError as exc:
             raise ValueError(_friendly_layout_error(exc)) from exc
+        images = result.images
+        for page_index in range(len(images)):
+            if progress is not None:
+                progress(page_index + 1)
         if not images:
             raise ValueError("未生成任何页面，请检查文字内容与参数")
         return images

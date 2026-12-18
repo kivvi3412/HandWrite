@@ -1,15 +1,21 @@
 [project]
 name = "handwrite"
-version = "2.1.0"
+version = "2.2.0"
 description = "手写体生成器：支持多页预览、PDF / 长图导出、随机种子复现、命令行批处理与 AI 自然语言操作"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "handright>=8.2.0",
     "pillow>=10.0.0",
+    "pymupdf>=1.28.2",
     "pyside6>=6.9.0",
+    "python-docx>=1.2.0",
     "toml>=0.10.2",
 ]
+
+[[tool.uv.index]]
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true
 
 [project.optional-dependencies]
 dist = [

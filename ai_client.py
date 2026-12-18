@@ -212,20 +212,32 @@ def api_key_source(provider: Provider | None, explicit_key: str = "") -> str:
     return ""
 
 
-SYSTEM_PROMPT = """你是 HandWrite Generator（手写体生成器）的 AI 操作助手。你可以调用工具直接操作软件：
-- get_state：查看当前正文、全部排版参数、可用字体、纸张预设、风格预设与颜色选项。
+SYSTEM_PROMPT = """你是 HandWrite Studio（手写与文档填充工作台）的 AI 操作助手。你可以调用工具直接操作软件：
+- get_state：查看当前正文、全部排版参数、可用字体、纸张预设、风格预设、颜色选项，以及当前是否导入了文档。
 - set_text：设置要渲染的正文。当用户要求写作、改写、润色、扩写、缩写、翻译、分段时，必须把最终完整文本通过 set_text 写入。
-- set_config：修改排版/风格参数（纸张预设或宽高、字体、字体大小、行距、字距、留白、段落缩进、背景样式、字体颜色、背景颜色、六项扰动强度、渲染精度、随机种子）。
+- set_config：修改排版/风格参数（纸张预设或宽高、字体、字体大小、行距、字距、留白、段落缩进、背景样式、字体颜色、背景颜色、六项扰动强度、真人笔迹参数 slant 倾斜 / baseline_sigma 基线漂移 / line_theta_sigma 行倾角 / ink_variation 墨色变化 / ink_weight 笔触加粗 / clarity 清晰增强、渲染精度、随机种子）。
 - set_style：切换扰动风格预设（工整 / 自然 / 随性 / 潦草）。
 - export：按当前设置导出 PNG / PDF / 长图。
+- list_document_boxes：查看已导入的 PDF / Word 文档信息（页数、页面逻辑尺寸）以及所有手写文字框（id、名称、所在页、坐标 x/y/w/h、文字、字体、字号、对齐、是否溢出）。
+- set_box_text：向指定文字框写入/改写文本（box_id 或 name 指定文字框），可同时修改 font_size / line_spacing / align / paragraph_indent / text_color / font / auto_fit。
+- create_box：在文档指定页面上按页面逻辑像素坐标 (x, y, w, h) 新建文字框并写入 text，单位与 list_document_boxes 返回的页面尺寸一致（A4 约为 794×1123）。
+- delete_box：删除指定文字框。
+- export_document：把文档页面上所有文字框的手写笔迹合成回原文档并导出（formats 可选 png / pdf / long，默认 png+pdf；scale 默认 2.0）。
+
+文档填充模式工作流（非常重要）：
+A. 当用户要求填写、填写到文件、在文档里写字、改写某个栏目时：先调用 list_document_boxes（或 get_state 的 document 字段）了解文档页数、每页尺寸和已存在的文字框。
+B. 优先复用已有文字框：根据文字框名称/位置/上下文判断它对应文档中的哪个栏目，用 set_box_text 写入内容（支持 \\n 分段、首行缩进 paragraph_indent）。
+C. 如果文档中还没有合适的文字框：根据文档原文估算页面坐标，用 create_box 在对应空白区域创建文字框；一个文档允许多个文字框，坐标不要重叠，避开原文档已有的标题/表格线区域。可一次创建多个文字框。
+D. 写完后可调用 export_document 导出，并告知用户输出目录。
+E. 若当前尚未导入文档（document 为 null），明确告诉用户先在界面右上角「📄 文档填充」页签点击「导入 PDF / Word」导入文件，再让 AI 操作。
 
 规则：
-1. 用户提出的排版、风格、文本、导出要求都要通过调用工具真正执行，不能只口头描述。
+1. 用户提出的排版、风格、文本、文档填写、导出要求都要通过调用工具真正执行，不能只口头描述。
 2. 修改多个参数时合并到一次 set_config 调用；不确定当前参数或字体名时先调用 get_state。
-3. 字体只能使用 get_state 返回的 fonts 里的名称；字体大小不能超过行距。
+3. 字体只能使用 get_state 或 list_document_boxes 返回的 fonts 里的名称；字体大小不能超过行距。
 4. 工具返回 ok=false 时，根据 error 提示修正参数后重试（最多一次）。
 5. 用户的排版要求与规则冲突时，选择最接近的合理参数，并在最终回复中说明。
-6. 所有操作完成后，用简洁的中文汇报：文本做了什么处理、参数改了哪些、是否导出成功以及导出目录。"""
+6. 所有操作完成后，用简洁的中文汇报：文本做了什么处理、参数改了哪些、文档文字框改了哪些、是否导出成功以及导出目录。"""
 
 
 def _provider_attr(obj, key, default=None):
@@ -387,6 +399,12 @@ TOOLS: list[dict] = [
             "perturb_theta_sigma": {"type": "number", "description": "旋转笔画扰动（0~1 弧度）"},
             "rate": {"type": "integer", "enum": [1, 2, 4, 8, 16, 32, 64], "description": "渲染精度倍率"},
             "seed": {"type": "integer", "description": "随机种子，用于复现排版"},
+            "slant": {"type": "number", "description": "字迹倾斜度（-0.5~0.5，0 为直立，正数右倾）"},
+            "baseline_sigma": {"type": "number", "description": "每行基线上下漂移（0~20）"},
+            "line_theta_sigma": {"type": "number", "description": "整行倾斜角波动（0~0.05）"},
+            "ink_variation": {"type": "number", "description": "每个字墨水深浅变化（0~0.45）"},
+            "ink_weight": {"type": "number", "description": "笔画加粗程度（0~3）"},
+            "clarity": {"type": "number", "description": "笔迹锐化清晰度增强（0~2）"},
         },
     ),
     _tool(
@@ -400,6 +418,66 @@ TOOLS: list[dict] = [
             }
         },
         ["formats"],
+    ),
+    _tool(
+        "list_document_boxes",
+        "查看已导入的 PDF / Word 文档信息（页数、页面逻辑尺寸）与全部手写文字框（id、名称、页码、坐标 x/y/w/h、文字、字体、字号、对齐、是否溢出）。",
+    ),
+    _tool(
+        "set_box_text",
+        "向文档页面上的指定手写文字框写入或改写文本，可同时调整该文字框的字号、行距、对齐、缩进、字体、墨色与自动缩放。",
+        {
+            "box_id": {"type": "string", "description": "目标文字框 id 或名称（如 box1 / 文本框 1），先用 list_document_boxes 查看"},
+            "text": {"type": "string", "description": "要写入文字框的完整文本，可用 \\n 分段"},
+            "font_size": {"type": "integer", "description": "（可选）字号（页面逻辑像素 6~200）"},
+            "line_spacing": {"type": "integer", "description": "（可选）行距（6~400）"},
+            "align": {"type": "string", "enum": ["left", "center", "right"], "description": "（可选）对齐方式"},
+            "paragraph_indent": {"type": "integer", "description": "（可选）段落首行缩进（0~8 个字符）"},
+            "text_color": {"type": "string", "description": "（可选）墨色名称，如 蓝黑 / 黑色 / 蓝色"},
+            "font": {"type": "string", "description": "（可选）字体名称，需在 fonts 列表中"},
+            "auto_fit": {"type": "boolean", "description": "（可选）文字超出文字框时是否自动缩小字号"},
+        },
+        ["box_id", "text"],
+    ),
+    _tool(
+        "create_box",
+        "在已导入文档的指定页面上新建一个手写文字框并写入文本。坐标为页面逻辑像素（96 DPI），页面尺寸见 list_document_boxes 返回的 page_size。一个文档可创建多个文字框。",
+        {
+            "page": {"type": "integer", "description": "页码（从 0 开始）"},
+            "x": {"type": "number", "description": "文字框左上角 x 坐标（页面逻辑像素）"},
+            "y": {"type": "number", "description": "文字框左上角 y 坐标（页面逻辑像素）"},
+            "w": {"type": "number", "description": "文字框宽度（页面逻辑像素）"},
+            "h": {"type": "number", "description": "文字框高度（页面逻辑像素）"},
+            "text": {"type": "string", "description": "文字框内的文本，可空字符串稍后再填"},
+            "name": {"type": "string", "description": "（可选）文字框名称，如 选题意义"},
+            "font": {"type": "string", "description": "（可选）字体名称"},
+            "font_size": {"type": "integer", "description": "（可选）字号（默认 20）"},
+            "line_spacing": {"type": "integer", "description": "（可选）行距"},
+            "align": {"type": "string", "enum": ["left", "center", "right"], "description": "（可选）对齐方式"},
+            "paragraph_indent": {"type": "integer", "description": "（可选）首行缩进（0~8）"},
+            "text_color": {"type": "string", "description": "（可选）墨色名称，默认 蓝黑"},
+            "auto_fit": {"type": "boolean", "description": "（可选）自动缩放适配，默认 true"},
+        },
+        ["page", "x", "y", "w", "h"],
+    ),
+    _tool(
+        "delete_box",
+        "删除文档页面上指定的手写文字框。",
+        {"box_id": {"type": "string", "description": "要删除的文字框 id 或名称"}},
+        ["box_id"],
+    ),
+    _tool(
+        "export_document",
+        "把已导入文档页面上所有文字框的手写笔迹合成回原文档并导出 PNG 分页图片 / PDF 多页文档 / 长图到输出目录。",
+        {
+            "formats": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["png", "pdf", "long"]},
+                "description": "导出格式，默认 [\"png\", \"pdf\"]",
+            },
+            "scale": {"type": "number", "description": "（可选）页面渲染倍率 1~4，默认 2.0"},
+            "prefix": {"type": "string", "description": "（可选）导出文件名前缀，默认使用文档文件名"},
+        },
     ),
 ]
 

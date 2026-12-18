@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "HandWrite Generator"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 # 支持的字体后缀
 FONT_SUFFIXES = (".ttf", ".otf")
