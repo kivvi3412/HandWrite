@@ -1,11 +1,12 @@
 [project]
 name = "handwrite"
-version = "0.1.0"
-description = "本项目为解决一些大学无用手写作业"
+version = "2.1.0"
+description = "手写体生成器：支持多页预览、PDF / 长图导出、随机种子复现、命令行批处理与 AI 自然语言操作"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "handright>=8.2.0",
+    "pillow>=10.0.0",
     "pyside6>=6.9.0",
     "toml>=0.10.2",
 ]

@@ -12,4 +12,14 @@ build/
 
 dist/
 
+release/
+
 main.spec
+
+*.egg-info/
+.pytest_cache/
+
+.env
+.env.*
+!.env.example
+baseline_test.png

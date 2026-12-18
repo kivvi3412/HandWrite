@@ -1,1 +1,0 @@
-pyside6-uic qt_gui.ui -o qt_gui.py
