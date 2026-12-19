@@ -66,7 +66,7 @@ QPushButton#pushButton_mode_handwrite, QPushButton#pushButton_mode_document {
     border: 1px solid rgba(255, 255, 255, 0.30);
     border-radius: 11px;
     color: #eef2ff;
-    padding: 8px 16px;
+    padding: 6px 14px;
     font-weight: 700;
     font-size: 13px;
 }
@@ -110,7 +110,7 @@ QTabWidget::pane {
     top: -1px;
 }
 QTabBar::tab {
-    padding: 7px 14px;
+    padding: 5px 12px;
     margin-right: 3px;
     border: 1px solid transparent;
     border-radius: 9px;
@@ -173,7 +173,7 @@ QPushButton {
     background: #ffffff;
     border: 1px solid #d5dcea;
     border-radius: 8px;
-    padding: 6px 12px;
+    padding: 5px 10px;
     color: #1e293b;
     font-weight: 600;
 }
@@ -185,7 +185,7 @@ QPushButton#pushButton_export {
     color: #ffffff;
     border: none;
     border-radius: 11px;
-    padding: 11px 16px;
+    padding: 8px 16px;
     font-size: 15px;
     font-weight: 800;
     letter-spacing: 1px;
@@ -201,7 +201,7 @@ QPushButton#pushButton_doc_export {
     color: #ffffff;
     border: none;
     border-radius: 11px;
-    padding: 10px 16px;
+    padding: 8px 16px;
     font-size: 15px;
     font-weight: 800;
     letter-spacing: 1px;
@@ -252,7 +252,7 @@ QFrame#box_editor_frame {
     border-radius: 10px;
 }
 QLabel#label_main_status {
-    padding: 8px 12px;
+    padding: 5px 10px;
     border-radius: 9px;
     background: #eef2ff;
     color: #4338ca;
@@ -302,25 +302,25 @@ class Ui_Form(object):
     def setupUi(self, Form: QDialog):
         Form.setObjectName("Form")
         Form.setWindowTitle("HandWrite Studio · 手写与文档填充工作台")
-        Form.resize(1320, 840)
-        Form.setMinimumSize(1120, 740)
+        Form.resize(1320, 680)
+        Form.setMinimumSize(1080, 560)
         Form.setStyleSheet(STYLE_SHEET)
         Form.setAcceptDrops(True)
 
         self.root_layout = QVBoxLayout(Form)
-        self.root_layout.setContentsMargins(16, 14, 16, 14)
-        self.root_layout.setSpacing(12)
+        self.root_layout.setContentsMargins(14, 8, 14, 8)
+        self.root_layout.setSpacing(8)
 
         # ============================ 顶部 Hero 区 ============================
         self.hero_frame = QFrame()
         self.hero_frame.setObjectName("hero_frame")
         self.hero_layout = QHBoxLayout(self.hero_frame)
-        self.hero_layout.setContentsMargins(18, 12, 18, 12)
-        self.hero_layout.setSpacing(12)
+        self.hero_layout.setContentsMargins(16, 7, 16, 7)
+        self.hero_layout.setSpacing(10)
 
         self.label_app_logo = QLabel("✒")
         self.label_app_logo.setObjectName("label_app_logo")
-        self.label_app_logo.setFixedSize(48, 48)
+        self.label_app_logo.setFixedSize(40, 40)
         self.label_app_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hero_layout.addWidget(self.label_app_logo)
 
@@ -376,14 +376,14 @@ class Ui_Form(object):
         self.img_preview.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
         )
-        self.img_preview.setMinimumHeight(420)
+        self.img_preview.setMinimumHeight(300)
         self.img_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.img_preview.setFrameShape(QFrame.Shape.NoFrame)
         self.preview_stack.addWidget(self.img_preview)
 
         self.doc_view = DocumentCanvas()
         self.doc_view.setObjectName("doc_view")
-        self.doc_view.setMinimumHeight(420)
+        self.doc_view.setMinimumHeight(300)
         self.doc_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.preview_stack.addWidget(self.doc_view)
         self.preview_card_layout.addWidget(self.preview_stack, 1)
@@ -763,14 +763,14 @@ class Ui_Form(object):
         self.textBrowser_ai_log.setObjectName("textBrowser_ai_log")
         self.textBrowser_ai_log.setOpenExternalLinks(False)
         self.textBrowser_ai_log.setPlaceholderText("AI 对话与操作记录会显示在这里…")
-        self.textBrowser_ai_log.setMinimumHeight(140)
+        self.textBrowser_ai_log.setMinimumHeight(90)
         self.ai_layout.addWidget(self.textBrowser_ai_log, 1)
 
         self.textEdit_ai_prompt = QPlainTextEdit()
         self.textEdit_ai_prompt.setPlaceholderText(
             "例如：把正文改写成更口语化的三段；用 A4 横线稿纸、蓝黑墨水、工整一点，导出 PDF"
         )
-        self.textEdit_ai_prompt.setFixedHeight(64)
+        self.textEdit_ai_prompt.setFixedHeight(52)
         self.ai_layout.addWidget(self.textEdit_ai_prompt)
 
         self.ai_button_layout = QHBoxLayout()
@@ -804,7 +804,7 @@ class Ui_Form(object):
         self.document_page = QWidget()
         self.doc_panel_layout = QVBoxLayout(self.document_page)
         self.doc_panel_layout.setContentsMargins(0, 0, 0, 0)
-        self.doc_panel_layout.setSpacing(8)
+        self.doc_panel_layout.setSpacing(6)
 
         self.doc_import_row = QHBoxLayout()
         self.doc_import_row.setSpacing(8)
@@ -852,15 +852,15 @@ class Ui_Form(object):
 
         self.listWidget_boxes = QListWidget()
         self.listWidget_boxes.setObjectName("listWidget_boxes")
-        self.listWidget_boxes.setFixedHeight(108)
+        self.listWidget_boxes.setFixedHeight(76)
         self.listWidget_boxes.setToolTip("点击切换文字框；选中后可拖动画布上的框调整位置")
         self.doc_panel_layout.addWidget(self.listWidget_boxes)
 
         self.box_editor_frame = QFrame()
         self.box_editor_frame.setObjectName("box_editor_frame")
         self.box_editor_layout = QVBoxLayout(self.box_editor_frame)
-        self.box_editor_layout.setContentsMargins(10, 8, 10, 8)
-        self.box_editor_layout.setSpacing(6)
+        self.box_editor_layout.setContentsMargins(10, 6, 10, 6)
+        self.box_editor_layout.setSpacing(5)
 
         self.label_box_editor_title = QLabel("文字框内容（选中文字框后在此输入）")
         self.label_box_editor_title.setObjectName("label_hint")
@@ -868,13 +868,13 @@ class Ui_Form(object):
 
         self.textEdit_box_text = QPlainTextEdit()
         self.textEdit_box_text.setPlaceholderText("先在左侧页面上拖拽框选一个文字框，然后在这里输入要手写的内容…")
-        self.textEdit_box_text.setMinimumHeight(96)
+        self.textEdit_box_text.setMinimumHeight(60)
         self.textEdit_box_text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.box_editor_layout.addWidget(self.textEdit_box_text, 1)
 
         self.box_form = QFormLayout()
         self.box_form.setHorizontalSpacing(10)
-        self.box_form.setVerticalSpacing(6)
+        self.box_form.setVerticalSpacing(4)
         self.box_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self.combo_box_font = QComboBox()
@@ -940,7 +940,7 @@ class Ui_Form(object):
         self.doc_export_button_row.setSpacing(8)
         self.pushButton_doc_export = QPushButton("🖋 导出手写文档")
         self.pushButton_doc_export.setObjectName("pushButton_doc_export")
-        self.pushButton_doc_export.setMinimumHeight(42)
+        self.pushButton_doc_export.setMinimumHeight(34)
         self.pushButton_doc_export.setToolTip("把全部文字框的手写笔迹合成回文档页面并导出")
         self.pushButton_doc_open = QPushButton("打开目录")
         self.doc_export_button_row.addWidget(self.pushButton_doc_export, 1)
