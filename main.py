@@ -94,6 +94,27 @@ class DocExportWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class DocLoadWorker(QThread):
+    """后台解析并排版导入文档（PDF / Word），避免主线程卡死。"""
+
+    progress = Signal(str)
+    loaded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, path: str, parent=None):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self):
+        try:
+            project = DocumentProject.load(self.path, progress=lambda msg: self.progress.emit(msg))
+            self.loaded.emit(project)
+        except DocumentError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"无法打开文档：{exc}")
+
+
 class AIWorker(QThread):
     """后台执行 AI 请求与工具调用循环；工具实际执行通过阻塞信号交回主线程。"""
 
@@ -171,6 +192,8 @@ class Windows(QDialog, Ui_Form):
         self._doc_loading = False
         self._doc_pixmap: QPixmap | None = None
         self._doc_worker: DocExportWorker | None = None
+        self._doc_load_worker: DocLoadWorker | None = None
+        self._doc_load_path: str = ""
         self._doc_last_result: dict | None = None
         self._doc_drag_active = False
         self._doc_composite = None  # 当前页合成预览图（PIL Image）
@@ -811,20 +834,59 @@ class Windows(QDialog, Ui_Form):
         )
         if not path:
             return False
-        return self.load_document(path)
+        return self.load_document_async(path)
 
-    def load_document(self, path: str) -> bool:
+    # ---------------------------------------------------------------- 后台打开文档
+    def load_document_async(self, path: str) -> bool:
+        """在后台线程解析/排版文档，GUI 保持可响应；完成后自动切到文档模式并刷新预览。"""
+        if self._doc_load_worker is not None and self._doc_load_worker.isRunning():
+            self.set_status("正在打开文档，请稍候…", "info")
+            return False
         if self._doc_worker is not None and self._doc_worker.isRunning():
             self.set_status("正在导出手写文档，请稍候再导入新文件", "info")
             return False
-        try:
-            project = DocumentProject.load(path)
-        except DocumentError as exc:
-            self.set_status(f"导入失败：{exc}", "error")
+        suffix = Path(path).suffix.lower()
+        if not Path(path).is_file():
+            self.set_status(f"导入失败：文件不存在：{path}", "error")
             return False
-        except Exception as exc:  # noqa: BLE001
-            self.set_status(f"导入失败：{exc}", "error")
+        if suffix == ".doc":
+            self.set_status("导入失败：暂不支持旧版 .doc 格式，请先在 Word / WPS 中另存为 .docx 后再导入", "error")
             return False
+        if suffix not in (".pdf", ".docx"):
+            self.set_status(f"导入失败：不支持的文件类型：{suffix or '未知'}（仅支持 .pdf 和 .docx）", "error")
+            return False
+        self._doc_load_path = path
+        worker = DocLoadWorker(path, self)
+        worker.progress.connect(self._on_doc_load_progress)
+        worker.loaded.connect(self._on_doc_loaded)
+        worker.failed.connect(self._on_doc_load_failed)
+        self._doc_load_worker = worker
+        self.pushButton_import_doc.setEnabled(False)
+        self.set_status(f"正在打开「{Path(path).name}」… 请稍候", "busy")
+        worker.start()
+        return True
+
+    def _on_doc_load_progress(self, message: str):
+        if self._doc_load_worker is not None and self._doc_load_worker.isRunning():
+            self.set_status(message, "busy")
+
+    def _on_doc_loaded(self, project):
+        worker = self._doc_load_worker
+        if worker is not None:
+            worker.wait(2000)
+        self._doc_load_worker = None
+        self.pushButton_import_doc.setEnabled(True)
+        self._apply_loaded_document(project)
+
+    def _on_doc_load_failed(self, message: str):
+        worker = self._doc_load_worker
+        if worker is not None:
+            worker.wait(2000)
+        self._doc_load_worker = None
+        self.pushButton_import_doc.setEnabled(True)
+        self.set_status(f"导入失败：{message}", "error")
+
+    def _apply_loaded_document(self, project: DocumentProject) -> bool:
         if self.doc_project is not None:
             self.doc_project.close()
         self.doc_project = project
@@ -853,6 +915,21 @@ class Windows(QDialog, Ui_Form):
             "success",
         )
         return True
+
+    def load_document(self, path: str) -> bool:
+        """同步打开文档（供测试或脚本调用；GUI 交互走 load_document_async）。"""
+        if self._doc_worker is not None and self._doc_worker.isRunning():
+            self.set_status("正在导出手写文档，请稍候再导入新文件", "info")
+            return False
+        try:
+            project = DocumentProject.load(path)
+        except DocumentError as exc:
+            self.set_status(f"导入失败：{exc}", "error")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"导入失败：{exc}", "error")
+            return False
+        return self._apply_loaded_document(project)
 
     # ---------------------------------------------------------------- 文档预览渲染
     def refresh_document_preview(self):
@@ -1375,7 +1452,7 @@ class Windows(QDialog, Ui_Form):
             file_path = Path(url.toLocalFile())
             suffix = file_path.suffix.lower()
             if suffix in (".pdf", ".docx", ".doc"):
-                self.load_document(str(file_path))
+                self.load_document_async(str(file_path))
                 event.acceptProposedAction()
                 return
             if suffix in (".txt", ".md"):
@@ -2416,6 +2493,8 @@ class Windows(QDialog, Ui_Form):
             self._worker.wait(5000)
         if self._doc_worker is not None and self._doc_worker.isRunning():
             self._doc_worker.wait(5000)
+        if self._doc_load_worker is not None and self._doc_load_worker.isRunning():
+            self._doc_load_worker.wait(5000)
         if self._ai_worker is not None and self._ai_worker.isRunning():
             self._ai_worker.wait(5000)
         if self.doc_project is not None:
@@ -2434,16 +2513,31 @@ def main():
     app.setStyle("Fusion")
     window = Windows()
     window.show()
+    open_target = ""
+    for arg in sys.argv[1:]:
+        if not arg.startswith("--") and Path(arg).suffix.lower() in (".pdf", ".docx", ".doc"):
+            open_target = arg
+            break
+    if open_target:
+        QTimer.singleShot(50, lambda: window.load_document_async(open_target))
     if "--smoke-test" in sys.argv:
-        # 开发/打包自检：启动后自动截图并退出
-        target = sys.argv[sys.argv.index("--smoke-test") + 1] if sys.argv.index("--smoke-test") + 1 < len(sys.argv) else ""
+        # 开发/打包自检：启动后自动截图并退出（附带文档参数时等文档加载完成再截图）
+        idx = sys.argv.index("--smoke-test")
+        target = sys.argv[idx + 1] if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("--") and Path(sys.argv[idx + 1]).suffix.lower() not in (".pdf", ".docx", ".doc") else ""
+        started = time.time()
 
         def _snap():
-            window.grab().save(target)
+            if open_target:
+                busy = window._doc_load_worker is not None and window._doc_load_worker.isRunning()
+                if (busy or window.doc_project is None) and time.time() - started < 30:
+                    QTimer.singleShot(300, _snap)
+                    return
+            if target:
+                window.grab().save(target)
             window.close()
             app.quit()
 
-        QTimer.singleShot(2500, _snap)
+        QTimer.singleShot(2500 if not open_target else 900, _snap)
     sys.exit(app.exec())
 
 

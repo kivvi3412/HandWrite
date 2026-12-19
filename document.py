@@ -253,18 +253,23 @@ class DocumentProject:
 
     # ------------------------------------------------------------------ 导入
     @classmethod
-    def load(cls, path: str) -> "DocumentProject":
+    def load(cls, path: str, progress=None) -> "DocumentProject":
         file_path = Path(path)
         if not file_path.is_file():
             raise DocumentError(f"文件不存在：{path}")
         suffix = file_path.suffix.lower()
         if suffix == ".pdf":
             project = cls(str(file_path), "pdf")
+            if progress:
+                try:
+                    progress("正在解析 PDF 文档…")
+                except Exception:  # noqa: BLE001
+                    pass
             project._load_pdf()
             return project
         if suffix == ".docx":
             project = cls(str(file_path), "docx")
-            project._load_docx()
+            project._load_docx(progress=progress)
             return project
         if suffix == ".doc":
             raise DocumentError("暂不支持旧版 .doc 格式，请先在 Word / WPS 中另存为 .docx 后再导入")
@@ -293,15 +298,24 @@ class DocumentProject:
                 pass
         self.document_text = "\n".join(texts).strip()
 
-    def _load_docx(self):
+    def _load_docx(self, progress=None):
         if not Path(self.path).is_file():
             raise DocumentError(f"文件不存在：{self.path}")
+        if progress:
+            try:
+                progress("正在解析 Word 文档…")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self._docx_doc = parse_docx(self.path)
         except Exception as exc:  # noqa: BLE001
             raise DocumentError(f"无法解析 Word 文档：{exc}") from exc
         try:
-            preview_pages = render_docx_document(self._docx_doc, scale=PREVIEW_SCALE)
+            def _report(n: int):
+                if progress:
+                    progress(f"正在排版 Word 文档：已生成 {n} 页…")
+
+            preview_pages = render_docx_document(self._docx_doc, scale=PREVIEW_SCALE, progress=_report)
         except Exception as exc:  # noqa: BLE001
             raise DocumentError(f"渲染 Word 文档失败：{exc}") from exc
         self._preview_pages = preview_pages

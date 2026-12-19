@@ -15,7 +15,89 @@ from typing import Any
 
 from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPen, QTextCharFormat, QTextLayout, QTextOption
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QGuiApplication,
+    QImage,
+    QPainter,
+    QPen,
+    QTextCharFormat,
+    QTextLayout,
+    QTextOption,
+)
+
+_FONT_ALIASES = {
+    "宋体": ("SimSun", "NSimSun", "Microsoft YaHei", "微软雅黑"),
+    "新宋体": ("NSimSun", "SimSun", "Microsoft YaHei"),
+    "黑体": ("SimHei", "Microsoft YaHei"),
+    "微软雅黑": ("Microsoft YaHei", "Microsoft YaHei UI", "SimSun"),
+    "楷体": ("KaiTi", "STKaiti", "SimSun"),
+    "仿宋": ("FangSong", "STFangsong", "SimSun"),
+    "等线": ("DengXian", "Microsoft YaHei", "SimSun"),
+    "华文中宋": ("STZhongsong", "SimSun"),
+    "华文楷体": ("STKaiti", "KaiTi", "SimSun"),
+    "华文仿宋": ("STFangsong", "FangSong", "SimSun"),
+    "Arial": ("Arial", "Microsoft YaHei", "SimSun"),
+    "Calibri": ("Calibri", "Microsoft YaHei", "SimSun"),
+    "Times New Roman": ("Times New Roman", "SimSun"),
+    "Cambria": ("Cambria", "SimSun"),
+}
+_font_env_cache: dict | None = None
+
+
+def _font_environment() -> dict:
+    """探测系统可用字体（仅在 GUI 线程/QGuiApplication 创建后缓存一次）。"""
+    global _font_env_cache
+    if _font_env_cache is not None:
+        return _font_env_cache
+    try:
+        families = list(QFontDatabase.families())
+    except Exception:  # noqa: BLE001
+        families = []
+    lookup: dict[str, str] = {}
+    for name in families:
+        lookup.setdefault(name.lower(), name)
+    fallback = ""
+    for cand in ("Microsoft YaHei", "微软雅黑", "SimSun", "宋体", "DengXian", "等线"):
+        hit = lookup.get(cand.lower())
+        if hit:
+            fallback = hit
+            break
+    if not fallback:
+        # 找任意支持简体中文的字体
+        for name in families:
+            try:
+                systems = QFontDatabase.writingSystems(name) or []
+                if QFontDatabase.WritingSystem.SimplifiedChinese in systems:
+                    fallback = name
+                    break
+            except Exception:  # noqa: BLE001
+                break
+    _font_env_cache = {"families": lookup, "fallback": fallback}
+    return _font_env_cache
+
+
+def resolve_font_family(family: str) -> str:
+    """把 Word 中的字体名（含中文别名）解析为系统实际安装的字体，避免显示方块/乱码。"""
+    env = _font_environment()
+    lookup = env["families"]
+    name = (family or "").strip()
+    if name:
+        hit = lookup.get(name.lower())
+        if hit:
+            return hit
+        for alias in _FONT_ALIASES.get(name, ()):
+            hit = lookup.get(alias.lower())
+            if hit:
+                return hit
+        # 去空格/大小写尝试一次，例如 "Microsoft YaHei UI"
+        squeezed = name.replace(" ", "").lower()
+        for key, hit in lookup.items():
+            if key.replace(" ", "") == squeezed:
+                return hit
+    return env["fallback"] or name or "SimSun"
 
 EMU_PER_PX = 914400.0 / 96.0  # 96 DPI 下 1px 对应的 EMU
 TWIPS_PER_PX = 15.0  # 96 DPI 下 1px 对应的 twips
@@ -386,7 +468,17 @@ def extract_docx_text(path: str) -> str:
 
 # --------------------------------------------------------------------------- 渲染
 def _qfont(run_or_default, size_px: float, bold=False, italic=False) -> QFont:
-    font = QFont(run_or_default)
+    family = resolve_font_family(str(run_or_default))
+    fallback = _font_environment().get("fallback") or ""
+    families = [family] if family else []
+    for extra in ("Microsoft YaHei", "微软雅黑", "SimSun", "宋体", fallback):
+        if extra and extra not in families:
+            hit = (_font_environment()["families"].get(extra.lower()))
+            if hit and hit not in families:
+                families.append(hit)
+    font = QFont(family)
+    if families and hasattr(font, "setFamilies"):
+        font.setFamilies(families)
     font.setPixelSize(max(1, int(round(size_px))))
     font.setBold(bold)
     font.setItalic(italic)
@@ -476,12 +568,34 @@ def _paragraph_runs_text_height(para: Paragraph, width: float) -> float:
     return height
 
 
-def render_docx_document(doc: DocxDocument, scale: float = 1.0) -> list[Image.Image]:
-    """把解析后的文档按页渲染为 PIL 图像，逻辑坐标 96 DPI，输出尺寸 = 逻辑尺寸 * scale。"""
+def render_docx_document(doc: DocxDocument, scale: float = 1.0, progress=None) -> list[Image.Image]:
+    """把解析后的文档按页渲染为 PIL 图像，逻辑坐标 96 DPI，输出尺寸 = 逻辑尺寸 * scale。
+
+    progress: 可选回调 progress(pages_done)，每完成一页调用一次（用于后台线程进度提示）。
+    """
     ensure_qt_app()
     ps = doc.page
     out_w = max(1, int(round(ps.width * scale)))
     out_h = max(1, int(round(ps.height * scale)))
+
+    layout_cache: dict[tuple[int, int], tuple[QTextLayout, float, list[tuple[Run, int, int]]]] = {}
+
+    def _get_layout(para: Paragraph, width: float):
+        key = (id(para), int(round(float(width) * 100)))
+        cached = layout_cache.get(key)
+        if cached is None:
+            cached = _layout_paragraph(para, width)
+            layout_cache[key] = cached
+        return cached
+
+    def _draw_paragraph_cached(painter: QPainter, para: Paragraph, x: float, y: float, width: float) -> float:
+        layout, height, _spans = _get_layout(para, width)
+        layout.draw(painter, QPointF(x, y))
+        return height
+
+    def _text_height_cached(para: Paragraph, width: float) -> float:
+        _layout, height, _spans = _get_layout(para, width)
+        return height
 
     pages: list[Image.Image] = []
     qimage = QImage(out_w, out_h, QImage.Format.Format_ARGB32)
@@ -514,6 +628,11 @@ def render_docx_document(doc: DocxDocument, scale: float = 1.0) -> list[Image.Im
         pil = Image.frombuffer("RGB", (img.width(), img.height()), bytes(ptr), "raw", "RGB", img.bytesPerLine(), 1).copy()
         pages.append(pil)
         page_no += 1
+        if progress is not None:
+            try:
+                progress(len(pages))
+            except Exception:  # noqa: BLE001
+                pass
         qimage = QImage(out_w, out_h, QImage.Format.Format_ARGB32)
         qimage.fill(QColor("#ffffff"))
         painter = QPainter(qimage)
@@ -538,7 +657,7 @@ def render_docx_document(doc: DocxDocument, scale: float = 1.0) -> list[Image.Im
         inner = cell_inner_width(tbl, cell, col_width)
         h = 0.0
         for para in cell.paragraphs:
-            h += _paragraph_runs_text_height(para, inner)
+            h += _text_height_cached(para, inner)
             h += para.space_before + para.space_after
         return max(h, 0.0)
 
@@ -553,7 +672,7 @@ def render_docx_document(doc: DocxDocument, scale: float = 1.0) -> list[Image.Im
             cy = y + tbl.cell_margin_tb
         for para in cell.paragraphs:
             cy += para.space_before
-            drew = _draw_paragraph(painter, para, x + tbl.cell_margin_lr, cy, inner)
+            drew = _draw_paragraph_cached(painter, para, x + tbl.cell_margin_lr, cy, inner)
             cy += drew + para.space_after
 
     def draw_table(tbl: Table):
@@ -670,14 +789,14 @@ def render_docx_document(doc: DocxDocument, scale: float = 1.0) -> list[Image.Im
         if isinstance(block, Paragraph):
             if block.text == "" and not block.runs:
                 # 空段落高度
-                height = _paragraph_runs_text_height(block, content_w)
+                height = _text_height_cached(block, content_w)
                 new_page_if_needed(height)
                 y += height + block.space_before + block.space_after
                 continue
-            height = _paragraph_runs_text_height(block, content_w)
+            height = _text_height_cached(block, content_w)
             new_page_if_needed(height + block.space_before + block.space_after)
             y += block.space_before
-            _draw_paragraph(painter, block, content_x, y, content_w)
+            _draw_paragraph_cached(painter, block, content_x, y, content_w)
             y += height + block.space_after
         elif isinstance(block, Table):
             draw_table(block)
@@ -686,8 +805,8 @@ def render_docx_document(doc: DocxDocument, scale: float = 1.0) -> list[Image.Im
     return pages
 
 
-def render_docx_pages(path: str, scale: float = 1.0) -> list[Image.Image]:
-    return render_docx_document(parse_docx(path), scale=scale)
+def render_docx_pages(path: str, scale: float = 1.0, progress=None) -> list[Image.Image]:
+    return render_docx_document(parse_docx(path), scale=scale, progress=progress)
 
 
 if __name__ == "__main__":  # pragma: no cover
