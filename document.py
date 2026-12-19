@@ -20,7 +20,7 @@ from docx_render import extract_docx_text, parse_docx, render_docx_document, ren
 from handwriting import count_fitting_lines, measure_lines, render_handwriting
 from tools import BasicTools
 
-PREVIEW_SCALE = 1.5
+PREVIEW_SCALE = 2.5  # 预览底图倍率（放大查看文档时保持清晰）
 SUPPORTED_KINDS = ("pdf", "docx")
 
 

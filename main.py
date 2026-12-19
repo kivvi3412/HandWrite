@@ -437,6 +437,10 @@ class Windows(QDialog, Ui_Form):
         self.doc_view.boxDeleteRequested.connect(self._on_canvas_box_delete)
         self.doc_view.boxDoubleClicked.connect(self._on_canvas_box_double_clicked)
         self.doc_view.selectionCleared.connect(self._on_canvas_selection_cleared)
+        self.doc_view.zoomChanged.connect(self._on_doc_zoom_changed)
+        self.pushButton_doc_zoom_out.clicked.connect(self.doc_view.zoom_out)
+        self.pushButton_doc_zoom_in.clicked.connect(self.doc_view.zoom_in)
+        self.pushButton_doc_zoom_fit.clicked.connect(self.doc_view.fit_to_window)
 
     # ================================================================ 通用
     def set_status(self, text: str, kind: str = "info"):
@@ -753,6 +757,12 @@ class Windows(QDialog, Ui_Form):
         self.pushButton_mode_document.setChecked(mode == "document")
         self.preview_stack.setCurrentIndex(0 if mode == "handwrite" else 1)
         self.panel_stack.setCurrentIndex(0 if mode == "handwrite" else 1)
+        doc_mode = mode == "document"
+        for widget in (
+            self.pushButton_doc_zoom_out, self.label_doc_zoom,
+            self.pushButton_doc_zoom_in, self.pushButton_doc_zoom_fit,
+        ):
+            widget.setVisible(doc_mode)
         if mode == "handwrite":
             if self._preview_pixmaps:
                 self._show_current_page(self.page_number.currentIndex())
@@ -909,6 +919,7 @@ class Windows(QDialog, Ui_Form):
         finally:
             self._doc_loading = False
         self.refresh_document_preview()
+        self.doc_view.fit_to_window()
         self.set_status(
             f"已导入「{Path(project.path).name}」· {project.page_count()} 页 · "
             f"在左侧页面上按住鼠标拖拽框选文字区域，可创建多个文字框",
@@ -965,6 +976,11 @@ class Windows(QDialog, Ui_Form):
         self._doc_composite = image
         self._display_doc_canvas()
 
+    def _on_doc_zoom_changed(self, factor: float):
+        label = getattr(self, "label_doc_zoom", None)
+        if label is not None:
+            label.setText(f"{int(round(float(factor) * 100))}%")
+
     def _display_doc_canvas(self):
         if self._mode != "document":
             return
@@ -973,18 +989,8 @@ class Windows(QDialog, Ui_Form):
         if project is None or image is None:
             self.doc_view.clear_canvas()
             return
-        vp = self.doc_view.viewport().size()
-        avail_w = max(vp.width() - 44, 120)
-        avail_h = max(vp.height() - 44, 120)
         source = self._pil_to_pixmap(image)
-        scaled = source.scaled(
-            avail_w, avail_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-        )
         logical_w, logical_h = project.page_size(self._doc_page_index)
-        origin = QPointF(
-            22 + max(0, (avail_w - scaled.width()) / 2.0),
-            22 + max(0, (avail_h - scaled.height()) / 2.0),
-        )
         warnings = getattr(self, "_doc_warnings", {})
         boxes_info = [
             {
@@ -999,12 +1005,9 @@ class Windows(QDialog, Ui_Form):
             for box in project.boxes_on_page(self._doc_page_index)
         ]
         self.doc_view.set_page_data(
-            self._doc_page_index, scaled, logical_w, logical_h, boxes_info,
-            selected_id=self._doc_selected_id, origin=origin,
+            self._doc_page_index, source, logical_w, logical_h, boxes_info,
+            selected_id=self._doc_selected_id,
         )
-        self.doc_view.resetTransform()
-        self.doc_view.fitInView(self.doc_view.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-        self.doc_view.viewport().update()
 
     # ---------------------------------------------------------------- 文字框列表与属性面板
     def _refresh_box_list(self):

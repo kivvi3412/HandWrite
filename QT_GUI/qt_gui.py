@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
@@ -415,7 +416,34 @@ class Ui_Form(object):
         self.nav_layout.addWidget(self.label_page_count)
         self.nav_layout.addWidget(self.pushButton_next)
         self.nav_layout.addStretch(1)
+        self.pushButton_doc_zoom_out = QPushButton("－")
+        self.pushButton_doc_zoom_out.setObjectName("pushButton_doc_zoom_out")
+        self.pushButton_doc_zoom_out.setToolTip("缩小文档（Ctrl + 滚轮）")
+        self.pushButton_doc_zoom_out.setFixedWidth(34)
+        self.label_doc_zoom = QLabel("100%")
+        self.label_doc_zoom.setObjectName("label_doc_zoom")
+        self.label_doc_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label_doc_zoom.setMinimumWidth(48)
+        self.label_doc_zoom.setToolTip("当前缩放比例（100% = 适应窗口），Ctrl + 滚轮也可缩放")
+        self.pushButton_doc_zoom_in = QPushButton("＋")
+        self.pushButton_doc_zoom_in.setObjectName("pushButton_doc_zoom_in")
+        self.pushButton_doc_zoom_in.setToolTip("放大文档，文字框与手写内容一起放大（Ctrl + 滚轮）")
+        self.pushButton_doc_zoom_in.setFixedWidth(34)
+        self.pushButton_doc_zoom_fit = QPushButton("适应窗口")
+        self.pushButton_doc_zoom_fit.setObjectName("pushButton_doc_zoom_fit")
+        self.pushButton_doc_zoom_fit.setToolTip("恢复适应窗口大小（重置缩放）")
+        self.nav_layout.addWidget(self.pushButton_doc_zoom_out)
+        self.nav_layout.addWidget(self.label_doc_zoom)
+        self.nav_layout.addWidget(self.pushButton_doc_zoom_in)
+        self.nav_layout.addWidget(self.pushButton_doc_zoom_fit)
+        self.nav_layout.addSpacing(6)
+        self.label_preview_info = QLabel("")
+        self.label_preview_info.setObjectName("label_hint")
+        self.label_preview_info.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.nav_layout.addWidget(self.label_preview_info)
+        for _w in (self.pushButton_doc_zoom_out, self.label_doc_zoom,
+                   self.pushButton_doc_zoom_in, self.pushButton_doc_zoom_fit):
+            _w.setVisible(False)
         self.left_layout.addWidget(self.frame_nav)
 
         self.body_layout.addLayout(self.left_layout, 1)
@@ -670,7 +698,12 @@ class Ui_Form(object):
         self.seed_layout.addWidget(self.pushButton_reroll)
         self.style_layout.addLayout(self.seed_layout)
         self.style_layout.addStretch(1)
-        self.tabs.addTab(self.tab_style, "风格")
+        style_scroll = QScrollArea()
+        style_scroll.setObjectName("style_scroll")
+        style_scroll.setWidgetResizable(True)
+        style_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        style_scroll.setWidget(self.tab_style)
+        self.tabs.addTab(style_scroll, "风格")
 
         # ---------------------------- Tab 4: 导出 ----------------------------
         self.tab_export = QWidget()
